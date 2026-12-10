@@ -232,23 +232,33 @@ export function AppProvider({ children }) {
   const addInventoryBatch = useCallback(
     (batchInput) => {
       const { actor, role } = actorInfo();
+      const cleanName = batchInput.medicineName.trim();
+      const matchedMed = state.inventory.find(
+        (b) => b.medicineName.toLowerCase() === cleanName.toLowerCase()
+      );
+      const resolvedMedicineId = (
+        batchInput.medicineId?.trim() ||
+        matchedMed?.medicineId ||
+        generateId('MED')
+      ).toUpperCase();
+
       const newBatch = {
         id: generateId('INV'),
-        medicineId: (batchInput.medicineId || generateId('MED')).trim().toUpperCase(),
-        medicineName: batchInput.medicineName.trim(),
-        category: batchInput.category || 'Antibiotics',
-        manufacturer: batchInput.manufacturer?.trim() || 'MedCore Pharma',
+        medicineId: resolvedMedicineId,
+        medicineName: cleanName,
+        category: batchInput.category || matchedMed?.category || 'Antibiotics',
+        manufacturer: batchInput.manufacturer?.trim() || matchedMed?.manufacturer || 'MedCore Pharma',
         batchNumber: batchInput.batchNumber.trim().toUpperCase(),
         quantity: Math.max(0, Number(batchInput.quantity) || 0),
         minThreshold: Math.max(1, Number(batchInput.minThreshold) || 15),
-        unit: batchInput.unit?.trim() || 'units',
+        unit: batchInput.unit?.trim() || matchedMed?.unit || 'units',
         manufacturingDate: batchInput.manufacturingDate || getTodayISO(),
         expiryDate: batchInput.expiryDate || addDaysISO(getTodayISO(), 180),
         facilityId: batchInput.facilityId,
-        supplier: batchInput.supplier?.trim() || 'Apex Clinical Supply',
+        supplier: batchInput.supplier?.trim() || matchedMed?.supplier || 'Apex Clinical Supply',
         avgDailyConsumption: Math.max(0.1, Number(batchInput.avgDailyConsumption) || 2),
         leadTimeDays: Math.max(1, Number(batchInput.leadTimeDays) || 5),
-        unitCost: Math.max(1, Number(batchInput.unitCost) || 15),
+        unitCost: Math.max(1, Number(batchInput.unitCost) || matchedMed?.unitCost || 15),
         coldChainRequired: Boolean(batchInput.coldChainRequired),
         trendFactor: 1.0,
       };
@@ -290,7 +300,7 @@ export function AppProvider({ children }) {
       addToast(`Added batch ${newBatch.batchNumber} (${newBatch.medicineName}).`, 'success', 'Inventory Added');
       return newBatch;
     },
-    [actorInfo, addToast]
+    [actorInfo, addToast, state.inventory]
   );
 
   const updateInventoryBatch = useCallback(
@@ -817,11 +827,20 @@ export function AppProvider({ children }) {
       const unitCost = Math.max(1, Number(orderInput.unitCost) || 15);
       const now = new Date().toISOString();
       const leadDays = Number(orderInput.leadTimeDays) || 5;
+      const cleanName = (orderInput.medicineName || '').trim();
+      const matchedMed = state.inventory.find(
+        (b) => b.medicineName.toLowerCase() === cleanName.toLowerCase()
+      );
+      const resolvedMedId = matchedMed
+        ? matchedMed.medicineId
+        : orderInput.medicineId && state.inventory.some((b) => b.medicineId === orderInput.medicineId && b.medicineName.toLowerCase() === cleanName.toLowerCase())
+          ? orderInput.medicineId
+          : generateId('MED');
 
       const newOrder = {
         id: generateId('PO'),
-        medicineId: orderInput.medicineId,
-        medicineName: orderInput.medicineName,
+        medicineId: resolvedMedId,
+        medicineName: cleanName,
         facilityId: orderInput.facilityId,
         supplier: orderInput.supplier || 'Apex Clinical Supply',
         quantity: qty,
@@ -857,7 +876,7 @@ export function AppProvider({ children }) {
       addToast(`Created procurement request ${newOrder.id}.`, 'success', 'Purchase Request Created');
       return newOrder;
     },
-    [actorInfo, addToast]
+    [actorInfo, addToast, state.inventory]
   );
 
   const updateProcurementStatus = useCallback(

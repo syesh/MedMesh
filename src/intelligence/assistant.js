@@ -64,6 +64,8 @@ function findMentionedFacilities(text, facilities) {
       lower.includes(codeLower) ||
       lower.includes(f.id.toLowerCase()) ||
       new RegExp(`\\bfac\\s*${letter}\\b`).test(lower) ||
+      new RegExp(`\\b(vs|versus|and|&)\\s+${letter}\\b`).test(lower) ||
+      new RegExp(`\\bcompare\\s+${letter}\\b`).test(lower) ||
       shortWords.some((w) => lower.includes(w));
 
     if (matchCode) matched.push(f);

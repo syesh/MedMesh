@@ -40,13 +40,14 @@ export function getBatchExpiryStatus(batch, today = getTodayISO()) {
   return { status: 'Valid', bucket: 'healthy', daysUntilExpiry, severity: 'healthy' };
 }
 
-export function getBatchStockStatus(batch, today = getTodayISO()) {
+export function getBatchStockStatus(batch, today = getTodayISO(), facilityUsableTotal = null) {
   const exp = getBatchExpiryStatus(batch, today);
   if (exp.status === 'Expired') return 'Expired';
-  if (batch.quantity <= 0) return 'Critical';
-  const daysRemaining = batch.avgDailyConsumption > 0 ? batch.quantity / batch.avgDailyConsumption : 999;
-  if (batch.quantity <= batch.minThreshold * 0.45 || daysRemaining <= 3) return 'Critical';
-  if (batch.quantity < batch.minThreshold || daysRemaining <= 7) return 'Low Stock';
+  if (batch.quantity <= 0) return 'Depleted';
+  const effectiveQty = facilityUsableTotal !== null ? facilityUsableTotal : batch.quantity;
+  const daysRemaining = batch.avgDailyConsumption > 0 ? effectiveQty / batch.avgDailyConsumption : 999;
+  if (effectiveQty <= batch.minThreshold * 0.45 || daysRemaining <= 3) return 'Critical';
+  if (effectiveQty < batch.minThreshold || daysRemaining <= 7) return 'Low Stock';
   return 'Healthy';
 }
 
@@ -103,13 +104,24 @@ export function computeIntelligence(state) {
     }
   });
 
+  // Pre-compute facility-medicine total usable stock so multi-batch facilities show accurate stock status
+  const facilityMedicineUsable = new Map();
+  state.inventory.forEach((batch) => {
+    const exp = getBatchExpiryStatus(batch, today);
+    if (exp.status !== 'Expired' && batch.quantity > 0) {
+      const k = `${batch.facilityId}::${batch.medicineId}`;
+      facilityMedicineUsable.set(k, (facilityMedicineUsable.get(k) || 0) + batch.quantity);
+    }
+  });
+
   // Enrich every batch
   const enrichedBatches = state.inventory.map((batch) => {
     const exp = getBatchExpiryStatus(batch, today);
     const reservedQty = reservedByBatch.get(batch.id) || 0;
     const freeQty = Math.max(0, batch.quantity - reservedQty);
     const facility = facilityMap.get(batch.facilityId);
-    const stockStatus = getBatchStockStatus(batch, today);
+    const pairUsable = facilityMedicineUsable.get(`${batch.facilityId}::${batch.medicineId}`) || 0;
+    const stockStatus = getBatchStockStatus(batch, today, pairUsable);
     return {
       ...batch,
       facilityName: facility ? facility.shortName : batch.facilityId,

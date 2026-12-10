@@ -109,7 +109,7 @@ export function DashboardPage() {
       </section>
 
       {/* Row 2: Calm Priority Redistribution Spotlight */}
-      {topProposal && (
+      {topProposal ? (
         <section
           aria-label="Top priority redistribution"
           className="mm-card flex flex-col justify-between gap-4 border-teal-200/80 bg-gradient-to-r from-teal-50/60 via-white to-white p-5 sm:flex-row sm:items-center"
@@ -140,6 +140,18 @@ export function DashboardPage() {
           >
             <span>Review Transfer</span>
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
+        </section>
+      ) : (
+        <section
+          aria-label="Redistribution status"
+          className="mm-card flex flex-col justify-between gap-3 border-emerald-200/70 bg-emerald-50/40 px-5 py-4 sm:flex-row sm:items-center"
+        >
+          <p className="text-xs font-medium text-emerald-900">
+            All recommended inter-facility redistributions have been actioned.
+          </p>
+          <Link to="/app/redistribution" className="text-xs font-semibold text-teal-700 hover:underline">
+            View Transfer History →
           </Link>
         </section>
       )}

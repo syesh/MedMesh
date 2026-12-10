@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -64,6 +64,12 @@ export function RedistributionPage() {
   };
 
   const rejectedCount = (state.rejectedProposals || []).length;
+
+  useEffect(() => {
+    if (activeTab === 'rejected' && rejectedCount === 0) {
+      setActiveTab('proposals');
+    }
+  }, [activeTab, rejectedCount]);
 
   return (
     <div className="space-y-6">

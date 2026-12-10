@@ -49,13 +49,15 @@ export function FacilitiesPage() {
   );
 
   const comparison = useMemo(() => {
-    const fA = analytics.facilitySummaries.find((f) => f.id === compareA);
-    const fB = analytics.facilitySummaries.find((f) => f.id === compareB);
+    const fA = analytics.facilitySummaries.find((f) => f.id === compareA) || analytics.facilitySummaries[0];
+    const fB = analytics.facilitySummaries.find((f) => f.id === compareB) || analytics.facilitySummaries[1] || analytics.facilitySummaries[0];
+    const idA = fA?.id;
+    const idB = fB?.id;
     const posA = new Map(
-      analytics.stockoutPositions.filter((p) => p.facilityId === compareA).map((p) => [p.medicineId, p])
+      analytics.stockoutPositions.filter((p) => p.facilityId === idA).map((p) => [p.medicineId, p])
     );
     const posB = new Map(
-      analytics.stockoutPositions.filter((p) => p.facilityId === compareB).map((p) => [p.medicineId, p])
+      analytics.stockoutPositions.filter((p) => p.facilityId === idB).map((p) => [p.medicineId, p])
     );
     const allMedIds = Array.from(new Set([...posA.keys(), ...posB.keys()]));
     const rows = allMedIds.map((id) => {

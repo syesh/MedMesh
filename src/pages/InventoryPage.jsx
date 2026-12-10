@@ -75,6 +75,22 @@ export function InventoryPage() {
   const [csvText, setCsvText] = useState('');
   const [parsedPreview, setParsedPreview] = useState([]);
 
+  const existingMedicines = useMemo(() => {
+    const map = new Map();
+    state.inventory.forEach((b) => {
+      if (!map.has(b.medicineName)) {
+        map.set(b.medicineName, {
+          medicineId: b.medicineId,
+          medicineName: b.medicineName,
+          category: b.category,
+          unit: b.unit,
+          unitCost: b.unitCost || 15,
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [state.inventory]);
+
   const filteredBatches = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     const list = analytics.enrichedBatches.filter((b) => {
@@ -289,6 +305,7 @@ export function InventoryPage() {
                 <option value="Low Stock">Low Stock</option>
                 <option value="Critical">Critical</option>
                 <option value="Expired">Expired</option>
+                <option value="Depleted">Depleted</option>
               </select>
             </div>
           </div>
@@ -466,12 +483,29 @@ export function InventoryPage() {
               <input
                 id="inv-name"
                 type="text"
+                list="medmesh-known-meds"
                 required
                 value={form.medicineName}
-                onChange={(e) => setForm({ ...form, medicineName: e.target.value })}
-                placeholder="e.g. Meropenem 1g IV Injection"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const match = existingMedicines.find((m) => m.medicineName.toLowerCase() === val.trim().toLowerCase());
+                  setForm({
+                    ...form,
+                    medicineName: val,
+                    medicineId: match ? match.medicineId : editingBatch ? form.medicineId : '',
+                    category: match ? match.category : form.category,
+                    unit: match ? match.unit : form.unit,
+                    unitCost: match ? match.unitCost : form.unitCost,
+                  });
+                }}
+                placeholder="Select existing medicine or enter a new one..."
                 className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
+              <datalist id="medmesh-known-meds">
+                {existingMedicines.map((m) => (
+                  <option key={m.medicineId} value={m.medicineName} />
+                ))}
+              </datalist>
             </div>
             <div>
               <label htmlFor="inv-batch" className="block text-xs font-medium text-slate-700">

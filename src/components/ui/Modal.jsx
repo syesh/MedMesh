@@ -33,6 +33,8 @@ export function Modal({ open, onClose, title, subtitle, size = 'md', children, f
     // Light-dismiss fallback when closedBy is unsupported (e.g., Safari)
     let pressedOutside = false;
     const isOutside = (e) => {
+      if (e.target !== dialog) return false;
+      if (e.clientX === 0 && e.clientY === 0) return false;
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };

@@ -30,6 +30,7 @@ const TONE_MAP = {
   'Expiring ≤7d': { dot: 'bg-rose-500', text: 'text-rose-700', chip: 'bg-rose-50/90 text-rose-700' },
   Rejected: { dot: 'bg-rose-500', text: 'text-rose-700', chip: 'bg-rose-50/90 text-rose-700' },
   Cancelled: { dot: 'bg-slate-400', text: 'text-slate-600', chip: 'bg-slate-100 text-slate-600' },
+  Depleted: { dot: 'bg-slate-300', text: 'text-slate-500', chip: 'bg-slate-100 text-slate-500' },
   Inactive: { dot: 'bg-slate-400', text: 'text-slate-500', chip: 'bg-slate-100 text-slate-600' },
 
   'In Transit': { dot: 'bg-blue-500', text: 'text-blue-700', chip: 'bg-blue-50/80 text-blue-700' },
