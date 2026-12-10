@@ -12,6 +12,13 @@
 
 ---
 
+## Demo
+
+https://med-mesh-omega.vercel.app/
+
+
+---
+
 ## 1. Chosen Vertical & Personas
 
 - **Challenge Vertical:** **Healthcare Supply Chain & Pharmacy Operations Intelligence (India)**
@@ -152,17 +159,6 @@ npm run dev
 npm run build
 npm run preview
 ```
-
----
-
-## 8. Deploying to Vercel
-
-MedMesh is pre-configured for **Vercel** via [`vercel.json`](./vercel.json):
-
-1. Push this repository to a **public GitHub repository** on a single branch (`main`).
-2. Import the repository at [vercel.com/new](https://vercel.com/new).
-3. *(Optional for Cloud Auth/Storage)* Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` under **Project Settings → Environment Variables**.
-4. Click **Deploy** — Vercel auto-detects Vite (`npm run build` → `dist`), applies SPA rewrites, immutable asset caching, and security headers automatically.
 
 ---
 
