@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Building2,
   CalendarClock,
+  ClipboardList,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -24,10 +25,10 @@ import {
 import { useApp } from '../context/AppContext';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { NetworkMap } from '../components/NetworkMap';
-import { formatCurrency, formatNumber, formatShortDate } from '../utils/format';
+import { formatCurrency, formatDateTime, formatNumber, formatShortDate } from '../utils/format';
 
 export function DashboardPage() {
-  const { analytics, isSimulationActive, simulation } = useApp();
+  const { state, analytics, isSimulationActive, simulation } = useApp();
   const navigate = useNavigate();
   const { kpis } = analytics;
   const topProposal = analytics.redistributionProposals[0];
@@ -433,6 +434,43 @@ export function DashboardPage() {
           </table>
         </div>
       </div>
+
+      {/* Row 6: Recent Operations Audit Trail */}
+      {(state.auditLogs || []).length > 0 && (
+        <section aria-label="Recent operations audit trail" className="mm-card overflow-hidden">
+          <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+            <div className="flex items-center gap-2.5">
+              <ClipboardList className="h-4 w-4 text-teal-600" aria-hidden="true" />
+              <div>
+                <h2 className="text-base font-bold text-navy-900">Recent Operations Audit Trail</h2>
+                <p className="text-xs text-slate-500">Live log of transfers, stock adjustments, and procurement actions</p>
+              </div>
+            </div>
+            <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 tabular-nums">
+              {state.auditLogs.length} events
+            </span>
+          </div>
+          <ul className="divide-y divide-slate-100">
+            {state.auditLogs.slice(0, 5).map((entry) => (
+              <li key={entry.id} className="flex flex-col justify-between gap-2 px-6 py-3.5 sm:flex-row sm:items-center">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-700">
+                      {entry.category}
+                    </span>
+                    <span className="text-sm font-semibold text-navy-900">{entry.action}</span>
+                    <span className="text-xs text-slate-500">by {entry.actor}</span>
+                  </div>
+                  <p className="mt-0.5 truncate text-xs text-slate-600">{entry.details}</p>
+                </div>
+                <span className="shrink-0 text-xs font-medium text-slate-400 tabular-nums">
+                  {formatDateTime(entry.timestamp)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

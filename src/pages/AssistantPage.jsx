@@ -53,7 +53,12 @@ export function AssistantPage() {
   const submitQuestion = (questionText) => {
     const clean = (questionText || '').trim();
     if (!clean) return;
-    const result = runAssistantQuery(clean, state, analytics, { user, simulation });
+    const lastAssistant = [...messages].reverse().find((m) => m.sender === 'assistant');
+    const result = runAssistantQuery(clean, state, analytics, {
+      user,
+      simulation,
+      lastTopic: lastAssistant?.payload?.topic || null,
+    });
     setMessages((prev) => [
       ...prev,
       { id: `u-${Date.now()}`, sender: 'user', text: clean },

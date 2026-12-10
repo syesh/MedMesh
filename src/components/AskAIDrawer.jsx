@@ -95,7 +95,12 @@ export function AskAIDrawer({ open, onClose }) {
   const handleAsk = (questionText) => {
     const clean = (questionText || '').trim();
     if (!clean) return;
-    const payload = runAssistantQuery(clean, state, analytics, { user, simulation });
+    const lastAssistant = [...messages].reverse().find((m) => m.sender === 'assistant');
+    const payload = runAssistantQuery(clean, state, analytics, {
+      user,
+      simulation,
+      lastTopic: lastAssistant?.payload?.topic || null,
+    });
     setMessages((prev) => [
       ...prev,
       { id: `du-${Date.now()}`, sender: 'user', text: clean },

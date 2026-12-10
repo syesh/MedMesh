@@ -78,12 +78,62 @@ export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
   const lower = question.toLowerCase();
   const user = context?.user || null;
   const simulation = context?.simulation || analytics?.simulation || null;
+  const lastTopic = context?.lastTopic || null;
   const isSimActive = Boolean(
     simulation && (simulation.demandMultiplier !== 1.0 || simulation.supplierDelayDays > 0)
   );
 
-  const mentionedFacilities = findMentionedFacilities(question, state.facilities);
-  const mentionedMed = findMentionedMedicine(question, analytics.stockoutPositions);
+  let mentionedFacilities = findMentionedFacilities(question, state.facilities);
+  let mentionedMed = findMentionedMedicine(question, analytics.stockoutPositions);
+
+  // Multi-turn pronoun resolution ("it", "that", "this medicine", "there") using lastTopic
+  const referencesPrevMed = /\b(it|that|this medicine|this drug|same one)\b/.test(lower);
+  const referencesPrevFac = /\b(there|that facility|this hospital|same site)\b/.test(lower);
+  if (!mentionedMed && referencesPrevMed && lastTopic?.medicineId) {
+    mentionedMed = analytics.stockoutPositions.find((p) => p.medicineId === lastTopic.medicineId) || null;
+  }
+  if (mentionedFacilities.length === 0 && referencesPrevFac && lastTopic?.facilityId) {
+    const prevFac = state.facilities.find((f) => f.id === lastTopic.facilityId);
+    if (prevFac) mentionedFacilities = [prevFac];
+  }
+
+  const resolvedTopic = {
+    medicineId: mentionedMed?.medicineId || lastTopic?.medicineId || null,
+    facilityId: mentionedFacilities[0]?.id || user?.facilityId || lastTopic?.facilityId || null,
+  };
+
+  // Helper to attach resolved multi-turn topic metadata to every response
+  const withTopic = (payload) => ({ ...payload, topic: resolvedTopic });
+
+  // 0. RECENT ACTIVITY / AUDIT LOG QUERIES
+  if (lower.includes('audit') || lower.includes('recent activity') || lower.includes('what happened') || lower.includes('log')) {
+    const logs = (state.auditLogs || []).slice(0, 6);
+    return withTopic({
+      headline: `Recent Operations Audit Trail (${(state.auditLogs || []).length} Events Logged)`,
+      answer:
+        logs.length > 0
+          ? `Latest recorded action: ${logs[0].action} by ${logs[0].actor} (${logs[0].role}) — ${logs[0].details}`
+          : 'No operational audit events have been recorded yet.',
+      metrics: [
+        { label: 'Total Audit Events', value: String((state.auditLogs || []).length), tone: 'info' },
+        { label: 'Completed Transfers', value: String(analytics.kpis.completedTransfers), tone: 'positive' },
+        { label: 'Active Transfers', value: String(analytics.kpis.activeTransfers), tone: 'info' },
+        { label: 'Purchase Orders', value: String((state.procurementOrders || []).length), tone: 'neutral' },
+      ],
+      table:
+        logs.length > 0
+          ? {
+              headers: ['Action', 'Actor', 'Category', 'Details'],
+              rows: logs.map((l) => [l.action, l.actor, l.category, l.details.slice(0, 72)]),
+            }
+          : null,
+      calculations: ['Every stock adjustment, redistribution approval, transfer completion, and PO is logged immutably in the workspace audit trail.'],
+      actions: [
+        { label: 'Open Overview Dashboard', path: '/app/dashboard' },
+        { label: 'View Redistribution Transfers', path: '/app/redistribution' },
+      ],
+    });
+  }
 
   // 0A. ROLE & USER-CONTEXT PERSONALIZED PRIORITIES
   if (
@@ -347,7 +397,7 @@ export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
       const matchingProcs = analytics.procurementRecommendations.filter((p) => p.medicineId === targetMed.medicineId);
 
       if (matchingProps.length > 0) {
-        return {
+        return withTopic({
           headline: `Yes — ${targetMed.medicineName} Shortage Can Be Resolved via Redistribution`,
           answer: `The intelligence engine identified ${matchingProps.length} viable internal transfer${matchingProps.length === 1 ? '' : 's'} for ${targetMed.medicineName}, avoiding immediate external procurement. Top match: transfer ${matchingProps[0].recommendedQty} ${matchingProps[0].unit} from ${matchingProps[0].sourceFacilityCode} to ${matchingProps[0].destinationFacilityCode} (${matchingProps[0].estimatedDeliveryHours}h transit).`,
           metrics: [
@@ -367,10 +417,10 @@ export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
           },
           calculations: matchingProps.map((p) => p.rationale),
           actions: [
-            { label: 'Approve in Redistribution Hub', path: '/app/redistribution' },
-            { label: 'Check Stockout Forecast', path: '/app/stockouts' },
+            { label: 'Authorize Top Transfer', path: `/app/redistribution?proposal=${encodeURIComponent(matchingProps[0].id)}` },
+            { label: 'Check Stockout Forecast', path: `/app/stockouts?facility=${encodeURIComponent(matchingProps[0].destinationFacilityId)}` },
           ],
-        };
+        });
       }
 
       const totalSurplus = medPositions.reduce((s, p) => s + p.surplusQuantity, 0);
@@ -445,7 +495,7 @@ export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
     const worst = positions[0];
     const proposals = analytics.redistributionProposals.filter((p) => p.medicineId === mentionedMed.medicineId);
 
-    return {
+    return withTopic({
       headline: `Risk Diagnostics: ${mentionedMed.medicineName}`,
       answer: `${worst.facilityCode} is the highest-risk site for ${mentionedMed.medicineName} with only ${worst.usableQuantity} ${worst.unit} usable stock and a weighted burn rate of ${worst.effectiveDailyConsumption} ${worst.unit}/day (${worst.daysRemaining} days remaining, est. stockout ${formatDate(worst.estimatedStockoutDate)}). ${
         proposals.length > 0
@@ -473,11 +523,13 @@ export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
         ...(proposals.length > 0 ? [`Redistribution Match: ${proposals[0].rationale}`] : []),
       ],
       actions: [
-        ...(proposals.length > 0 ? [{ label: 'Approve Transfer Proposal', path: '/app/redistribution' }] : []),
-        { label: 'View Stockout Forecast', path: '/app/stockouts' },
+        ...(proposals.length > 0
+          ? [{ label: 'Authorize Transfer Proposal', path: `/app/redistribution?proposal=${encodeURIComponent(proposals[0].id)}` }]
+          : []),
+        { label: 'View Stockout Forecast', path: `/app/stockouts?facility=${encodeURIComponent(worst.facilityId)}` },
         { label: 'Open Procurement Plan', path: '/app/procurement' },
       ],
-    };
+    });
   }
 
   // 4. WHICH MEDICINES ARE MOST LIKELY TO RUN OUT?

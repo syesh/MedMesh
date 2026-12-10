@@ -2,7 +2,14 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { createSeedData, DEMO_USERS } from '../data/seedData';
 import { computeIntelligence, DEFAULT_SIMULATION } from '../intelligence/engine';
 import { isSupabaseConfigured, ROLE_PREVIEW_ENABLED, supabase } from '../lib/supabase';
-import { addDaysISO, daysBetween, generateId, getTodayISO } from '../utils/format';
+import { addDaysISO, generateId, getTodayISO } from '../utils/format';
+import {
+  applyApproveProposal,
+  applyImmediateRedistribution,
+  applyProcurementStatusChange,
+  applyStockAdjustment,
+  applyTransferStatusChange,
+} from './stateActions';
 
 const STORAGE_KEY = 'medmesh_state_v2_in';
 const AUTH_STORAGE_KEY = 'medmesh_auth_v2_in';
@@ -586,60 +593,17 @@ export function AppProvider({ children }) {
   const adjustStock = useCallback(
     (batchId, deltaQty, reason = 'Manual Stock Adjustment') => {
       const { actor, role } = actorInfo();
-      const existing = state.inventory.find((b) => b.id === batchId);
-      if (!existing) return { ok: false, error: 'Batch not found.' };
-      const delta = Number(deltaQty);
-      if (!Number.isFinite(delta) || delta === 0) return { ok: false, error: 'Enter a non-zero quantity.' };
-      const nextQty = existing.quantity + delta;
-      if (nextQty < 0) {
-        return {
-          ok: false,
-          error: `Cannot deduct ${Math.abs(delta)} ${existing.unit}; only ${existing.quantity} available.`,
-        };
-      }
-
-      const now = new Date().toISOString();
-      setState((prev) => ({
-        ...prev,
-        inventory: prev.inventory.map((b) => (b.id === batchId ? { ...b, quantity: nextQty } : b)),
-        transactions: [
-          {
-            id: generateId('TXN'),
-            timestamp: now,
-            type: delta > 0 ? 'Stock Added' : 'Dispensed / Deducted',
-            facilityId: existing.facilityId,
-            medicineId: existing.medicineId,
-            medicineName: existing.medicineName,
-            batchNumber: existing.batchNumber,
-            delta,
-            resultingQty: nextQty,
-            unit: existing.unit,
-            actor,
-            note: reason,
-          },
-          ...prev.transactions,
-        ],
-        auditLogs: [
-          {
-            id: generateId('AUD'),
-            timestamp: now,
-            actor,
-            role,
-            category: 'Inventory',
-            action: 'Stock Adjustment',
-            details: `Adjusted ${existing.medicineName} (${existing.batchNumber}) by ${delta > 0 ? '+' : ''}${delta} ${existing.unit} (${reason}). New qty: ${nextQty}.`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
+      const res = applyStockAdjustment(state, { batchId, deltaQty, reason, actor, role });
+      if (!res.ok) return res;
+      setState(res.state);
       addToast(
-        `${existing.batchNumber}: ${delta > 0 ? '+' : ''}${delta} ${existing.unit} (Now ${nextQty})`,
+        `${res.batch.batchNumber}: ${res.delta > 0 ? '+' : ''}${res.delta} ${res.batch.unit} (Now ${res.nextQty})`,
         'success',
         'Stock Adjusted'
       );
       return { ok: true };
     },
-    [actorInfo, addToast, state.inventory]
+    [actorInfo, addToast, state]
   );
 
   const deleteInventoryBatch = useCallback(
@@ -745,244 +709,40 @@ export function AppProvider({ children }) {
   const approveRedistributionProposal = useCallback(
     (proposal, customQuantity = null) => {
       const { actor, role } = actorInfo();
-      const qty = Math.round(Number(customQuantity ?? proposal.recommendedQty));
-
-      // Live validation against current batch state
-      const sourceBatch = state.inventory.find((b) => b.id === proposal.batchId);
-      if (!sourceBatch) {
-        addToast('Source batch is no longer available.', 'error', 'Validation Failed');
-        return { ok: false, error: 'Source batch no longer exists.' };
+      const res = applyApproveProposal(state, { proposal, customQuantity, actor, role });
+      if (!res.ok) {
+        addToast(res.error, 'error', 'Validation Failed');
+        return res;
       }
-
-      const today = getTodayISO();
-      if (sourceBatch.expiryDate < today) {
-        addToast('Cannot approve transfer: batch has expired.', 'error', 'Expired Stock Blocked');
-        return { ok: false, error: 'Expired medicines can never be redistributed.' };
-      }
-
-      // Check unreserved free stock
-      const reservedQty = state.transfers
-        .filter((t) => (t.status === 'Pending Dispatch' || t.status === 'In Transit') && t.batchId === sourceBatch.id)
-        .reduce((s, t) => s + t.quantity, 0);
-      const freeQty = sourceBatch.quantity - reservedQty;
-
-      if (!Number.isFinite(qty) || qty <= 0) {
-        return { ok: false, error: 'Transfer quantity must be greater than zero.' };
-      }
-      if (qty > freeQty) {
-        return {
-          ok: false,
-          error: `Requested ${qty} ${sourceBatch.unit} exceeds available unreserved batch quantity (${freeQty}).`,
-        };
-      }
-
-      const now = new Date().toISOString();
-      const newTransfer = {
-        id: generateId('TRF'),
-        proposalKey: proposal.proposalKey,
-        medicineId: proposal.medicineId,
-        medicineName: proposal.medicineName,
-        batchId: proposal.batchId,
-        batchNumber: proposal.batchNumber,
-        batchExpiryDate: proposal.batchExpiryDate,
-        sourceFacilityId: proposal.sourceFacilityId,
-        destinationFacilityId: proposal.destinationFacilityId,
-        quantity: qty,
-        unit: proposal.unit,
-        estimatedDeliveryHours: proposal.estimatedDeliveryHours,
-        status: 'Pending Dispatch',
-        priority: proposal.priority,
-        rationale: proposal.rationale,
-        expectedImpact: proposal.expectedImpact,
-        approvedBy: actor,
-        createdAt: now,
-        updatedAt: now,
-        completedAt: null,
-      };
-
-      setState((prev) => ({
-        ...prev,
-        transfers: [newTransfer, ...prev.transfers],
-        auditLogs: [
-          {
-            id: generateId('AUD'),
-            timestamp: now,
-            actor,
-            role,
-            category: 'Redistribution',
-            action: 'Proposal Approved',
-            details: `Approved transfer ${newTransfer.id}: ${qty} ${proposal.unit} of ${proposal.medicineName} (Batch ${proposal.batchNumber}) from ${proposal.sourceFacilityCode} to ${proposal.destinationFacilityCode}. Status: Pending Dispatch.`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
+      setState(res.state);
       addToast(
-        `Transfer ${newTransfer.id} approved (${qty} ${proposal.unit} → ${proposal.destinationFacilityCode}).`,
+        `Transfer ${res.transfer.id} approved (${res.transfer.quantity} ${proposal.unit} → ${proposal.destinationFacilityCode}).`,
         'success',
         'Redistribution Approved'
       );
-      return { ok: true, transfer: newTransfer };
+      return { ok: true, transfer: res.transfer };
     },
-    [actorInfo, addToast, state.inventory, state.transfers]
+    [actorInfo, addToast, state]
   );
 
   // One-click atomic Approve & Complete Delivery (rebalances both facilities immediately)
   const executeRedistributionImmediately = useCallback(
     (proposal, customQuantity = null) => {
       const { actor, role } = actorInfo();
-      const qty = Math.round(Number(customQuantity ?? proposal.recommendedQty));
-      const sourceBatch = state.inventory.find((b) => b.id === proposal.batchId);
-      if (!sourceBatch) {
-        addToast('Source batch is no longer available.', 'error', 'Validation Failed');
-        return { ok: false, error: 'Source batch no longer exists.' };
+      const res = applyImmediateRedistribution(state, { proposal, customQuantity, actor, role });
+      if (!res.ok) {
+        addToast(res.error, 'error', 'Transfer Failed');
+        return res;
       }
-
-      const today = getTodayISO();
-      if (sourceBatch.expiryDate < today) {
-        addToast('Cannot execute transfer: batch has expired.', 'error', 'Expired Stock Blocked');
-        return { ok: false, error: 'Expired medicines can never be redistributed.' };
-      }
-
-      const reservedQty = state.transfers
-        .filter((t) => (t.status === 'Pending Dispatch' || t.status === 'In Transit') && t.batchId === sourceBatch.id)
-        .reduce((s, t) => s + t.quantity, 0);
-      const freeQty = sourceBatch.quantity - reservedQty;
-
-      if (!Number.isFinite(qty) || qty <= 0) {
-        return { ok: false, error: 'Transfer quantity must be greater than zero.' };
-      }
-      if (qty > freeQty) {
-        return {
-          ok: false,
-          error: `Requested ${qty} ${sourceBatch.unit} exceeds available unreserved batch quantity (${freeQty}).`,
-        };
-      }
-
-      const now = new Date().toISOString();
-      const transferId = generateId('TRF');
-      const newSourceQty = sourceBatch.quantity - qty;
-      const destRef = state.inventory.find(
-        (b) => b.facilityId === proposal.destinationFacilityId && b.medicineId === proposal.medicineId
-      );
-      const existingDestSameBatch = state.inventory.find(
-        (b) =>
-          b.facilityId === proposal.destinationFacilityId &&
-          b.medicineId === proposal.medicineId &&
-          b.batchNumber === sourceBatch.batchNumber
-      );
-
-      let updatedInventory;
-      let resultingDestBatchQty;
-      if (existingDestSameBatch) {
-        resultingDestBatchQty = existingDestSameBatch.quantity + qty;
-        updatedInventory = state.inventory.map((b) => {
-          if (b.id === sourceBatch.id) return { ...b, quantity: newSourceQty };
-          if (b.id === existingDestSameBatch.id) return { ...b, quantity: resultingDestBatchQty };
-          return b;
-        });
-      } else {
-        resultingDestBatchQty = qty;
-        const transferredBatch = {
-          ...sourceBatch,
-          id: generateId('INV'),
-          facilityId: proposal.destinationFacilityId,
-          quantity: qty,
-          minThreshold: destRef ? destRef.minThreshold : sourceBatch.minThreshold,
-          avgDailyConsumption: destRef ? destRef.avgDailyConsumption : sourceBatch.avgDailyConsumption,
-          trendFactor: destRef ? destRef.trendFactor : 1.0,
-        };
-        updatedInventory = [
-          transferredBatch,
-          ...state.inventory.map((b) => (b.id === sourceBatch.id ? { ...b, quantity: newSourceQty } : b)),
-        ];
-      }
-
-      const daysToExp = daysBetween(today, sourceBatch.expiryDate);
-      const rescuedExpiryUnits = daysToExp <= 45 ? qty : 0;
-      const rescuedExpiryValue = Number((rescuedExpiryUnits * (sourceBatch.unitCost || 10)).toFixed(0));
-
-      const completedTransfer = {
-        id: transferId,
-        proposalKey: proposal.proposalKey,
-        medicineId: proposal.medicineId,
-        medicineName: proposal.medicineName,
-        batchId: proposal.batchId,
-        batchNumber: proposal.batchNumber,
-        batchExpiryDate: proposal.batchExpiryDate,
-        sourceFacilityId: proposal.sourceFacilityId,
-        destinationFacilityId: proposal.destinationFacilityId,
-        quantity: qty,
-        unit: proposal.unit,
-        estimatedDeliveryHours: proposal.estimatedDeliveryHours,
-        status: 'Completed',
-        priority: proposal.priority,
-        rationale: proposal.rationale,
-        expectedImpact: proposal.expectedImpact,
-        approvedBy: actor,
-        createdAt: now,
-        updatedAt: now,
-        completedAt: now,
-        rescuedExpiryUnits,
-        rescuedExpiryValue,
-      };
-
-      setState((prev) => ({
-        ...prev,
-        inventory: updatedInventory,
-        transfers: [completedTransfer, ...prev.transfers],
-        transactions: [
-          {
-            id: generateId('TXN'),
-            timestamp: now,
-            type: 'Transfer In',
-            facilityId: proposal.destinationFacilityId,
-            medicineId: proposal.medicineId,
-            medicineName: proposal.medicineName,
-            batchNumber: proposal.batchNumber,
-            delta: qty,
-            resultingQty: resultingDestBatchQty,
-            unit: proposal.unit,
-            actor,
-            note: `Completed redistribution ${transferId} received from ${proposal.sourceFacilityCode}`,
-          },
-          {
-            id: generateId('TXN'),
-            timestamp: now,
-            type: 'Transfer Out',
-            facilityId: proposal.sourceFacilityId,
-            medicineId: proposal.medicineId,
-            medicineName: proposal.medicineName,
-            batchNumber: proposal.batchNumber,
-            delta: -qty,
-            resultingQty: newSourceQty,
-            unit: proposal.unit,
-            actor,
-            note: `Completed redistribution ${transferId} dispatched to ${proposal.destinationFacilityCode}`,
-          },
-          ...prev.transactions,
-        ],
-        auditLogs: [
-          {
-            id: generateId('AUD'),
-            timestamp: now,
-            actor,
-            role,
-            category: 'Redistribution',
-            action: 'Transfer Executed',
-            details: `Executed ${transferId}: transferred ${qty} ${proposal.unit} of ${proposal.medicineName} (${proposal.batchNumber}) from ${proposal.sourceFacilityCode} to ${proposal.destinationFacilityCode}. Inventories rebalanced immediately.`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
-
+      setState(res.state);
       addToast(
-        `Transferred ${qty} ${proposal.unit} (${proposal.sourceFacilityCode} → ${proposal.destinationFacilityCode}). Inventories updated!`,
+        `Transferred ${res.transfer.quantity} ${proposal.unit} (${proposal.sourceFacilityCode} → ${proposal.destinationFacilityCode}). Inventories updated!`,
         'success',
         'Transfer Completed'
       );
-      return { ok: true, transfer: completedTransfer };
+      return { ok: true, transfer: res.transfer };
     },
-    [actorInfo, addToast, state.inventory, state.transfers]
+    [actorInfo, addToast, state]
   );
 
   const rejectRedistributionProposal = useCallback(
@@ -1038,172 +798,24 @@ export function AppProvider({ children }) {
   const updateTransferStatus = useCallback(
     (transferId, nextStatus) => {
       const { actor, role } = actorInfo();
-      const transfer = state.transfers.find((t) => t.id === transferId);
-      if (!transfer) return { ok: false, error: 'Transfer not found.' };
-      if (transfer.status === 'Completed' || transfer.status === 'Cancelled') {
-        return { ok: false, error: `Transfer ${transferId} is already ${transfer.status}.` };
+      const res = applyTransferStatusChange(state, { transferId, nextStatus, actor, role });
+      if (!res.ok) {
+        addToast(res.error, 'error', 'Transfer Failed');
+        return res;
       }
-
-      const now = new Date().toISOString();
-
-      // Completing transfer atomically updates BOTH facilities' inventory & validates stock
+      setState(res.state);
       if (nextStatus === 'Completed') {
-        const sourceBatch = state.inventory.find((b) => b.id === transfer.batchId);
-        if (!sourceBatch) {
-          addToast('Cannot complete transfer: source batch missing.', 'error', 'Transfer Failed');
-          return { ok: false, error: 'Source batch missing.' };
-        }
-        if (sourceBatch.expiryDate < getTodayISO()) {
-          addToast('Cannot complete transfer: source batch expired before delivery.', 'error', 'Expiry Guard');
-          return { ok: false, error: 'Source batch expired.' };
-        }
-        if (sourceBatch.quantity < transfer.quantity) {
-          addToast(
-            `Cannot complete transfer: source batch only has ${sourceBatch.quantity} ${sourceBatch.unit} left.`,
-            'error',
-            'Insufficient Quantity'
-          );
-          return { ok: false, error: 'Insufficient source quantity.' };
-        }
-
-        const newSourceQty = sourceBatch.quantity - transfer.quantity;
-        // Find destination reference metadata for consumption/threshold defaults
-        const destRef = state.inventory.find(
-          (b) => b.facilityId === transfer.destinationFacilityId && b.medicineId === transfer.medicineId
-        );
-        // Check if destination already has the exact same batchNumber
-        const existingDestSameBatch = state.inventory.find(
-          (b) =>
-            b.facilityId === transfer.destinationFacilityId &&
-            b.medicineId === transfer.medicineId &&
-            b.batchNumber === sourceBatch.batchNumber
-        );
-
-        let updatedInventory;
-        let resultingDestBatchQty;
-
-        if (existingDestSameBatch) {
-          resultingDestBatchQty = existingDestSameBatch.quantity + transfer.quantity;
-          updatedInventory = state.inventory.map((b) => {
-            if (b.id === sourceBatch.id) return { ...b, quantity: newSourceQty };
-            if (b.id === existingDestSameBatch.id) return { ...b, quantity: resultingDestBatchQty };
-            return b;
-          });
-        } else {
-          resultingDestBatchQty = transfer.quantity;
-          const transferredBatch = {
-            ...sourceBatch,
-            id: generateId('INV'),
-            facilityId: transfer.destinationFacilityId,
-            quantity: transfer.quantity,
-            minThreshold: destRef ? destRef.minThreshold : sourceBatch.minThreshold,
-            avgDailyConsumption: destRef ? destRef.avgDailyConsumption : sourceBatch.avgDailyConsumption,
-            trendFactor: destRef ? destRef.trendFactor : 1.0,
-          };
-          updatedInventory = [
-            transferredBatch,
-            ...state.inventory.map((b) => (b.id === sourceBatch.id ? { ...b, quantity: newSourceQty } : b)),
-          ];
-        }
-
-        const facMap = new Map(state.facilities.map((f) => [f.id, f.code]));
-        const srcCode = facMap.get(transfer.sourceFacilityId) || transfer.sourceFacilityId;
-        const dstCode = facMap.get(transfer.destinationFacilityId) || transfer.destinationFacilityId;
-        const daysToExp = daysBetween(getTodayISO(), sourceBatch.expiryDate);
-        const rescuedExpiryUnits = daysToExp <= 45 ? transfer.quantity : 0;
-        const rescuedExpiryValue = Number((rescuedExpiryUnits * (sourceBatch.unitCost || 10)).toFixed(0));
-
-        setState((prev) => ({
-          ...prev,
-          inventory: updatedInventory,
-          transfers: prev.transfers.map((t) =>
-            t.id === transferId
-              ? {
-                  ...t,
-                  status: 'Completed',
-                  updatedAt: now,
-                  completedAt: now,
-                  rescuedExpiryUnits,
-                  rescuedExpiryValue,
-                }
-              : t
-          ),
-          transactions: [
-            {
-              id: generateId('TXN'),
-              timestamp: now,
-              type: 'Transfer In',
-              facilityId: transfer.destinationFacilityId,
-              medicineId: transfer.medicineId,
-              medicineName: transfer.medicineName,
-              batchNumber: transfer.batchNumber,
-              delta: transfer.quantity,
-              resultingQty: resultingDestBatchQty,
-              unit: transfer.unit,
-              actor,
-              note: `Completed redistribution ${transfer.id} received from ${srcCode}`,
-            },
-            {
-              id: generateId('TXN'),
-              timestamp: now,
-              type: 'Transfer Out',
-              facilityId: transfer.sourceFacilityId,
-              medicineId: transfer.medicineId,
-              medicineName: transfer.medicineName,
-              batchNumber: transfer.batchNumber,
-              delta: -transfer.quantity,
-              resultingQty: newSourceQty,
-              unit: transfer.unit,
-              actor,
-              note: `Completed redistribution ${transfer.id} dispatched to ${dstCode}`,
-            },
-            ...prev.transactions,
-          ],
-          auditLogs: [
-            {
-              id: generateId('AUD'),
-              timestamp: now,
-              actor,
-              role,
-              category: 'Redistribution',
-              action: 'Transfer Completed',
-              details: `Completed ${transfer.id}: transferred ${transfer.quantity} ${transfer.unit} of ${transfer.medicineName} (${transfer.batchNumber}) from ${srcCode} to ${dstCode}. Both facility inventories updated.`,
-            },
-            ...prev.auditLogs,
-          ],
-        }));
-
         addToast(
-          `Transfer ${transfer.id} completed! Both ${srcCode} and ${dstCode} inventories updated.`,
+          `Transfer ${transferId} completed! Both ${res.srcCode} and ${res.dstCode} inventories updated.`,
           'success',
           'Inventory Rebalanced'
         );
-        return { ok: true };
+      } else {
+        addToast(`Transfer ${transferId} marked as ${nextStatus}.`, 'info', 'Transfer Updated');
       }
-
-      // Non-completion status update (In Transit or Cancelled)
-      setState((prev) => ({
-        ...prev,
-        transfers: prev.transfers.map((t) =>
-          t.id === transferId ? { ...t, status: nextStatus, updatedAt: now } : t
-        ),
-        auditLogs: [
-          {
-            id: generateId('AUD'),
-            timestamp: now,
-            actor,
-            role,
-            category: 'Redistribution',
-            action: `Transfer ${nextStatus}`,
-            details: `Updated transfer ${transferId} (${transfer.medicineName}, ${transfer.quantity} ${transfer.unit}) to ${nextStatus}.`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
-      addToast(`Transfer ${transferId} marked as ${nextStatus}.`, 'info', 'Transfer Updated');
       return { ok: true };
     },
-    [actorInfo, addToast, state.facilities, state.inventory, state.transfers]
+    [actorInfo, addToast, state]
   );
 
   // =========================================================================
@@ -1271,106 +883,20 @@ export function AppProvider({ children }) {
   const updateProcurementStatus = useCallback(
     (orderId, nextStatus) => {
       const { actor, role } = actorInfo();
-      const order = state.procurementOrders.find((o) => o.id === orderId);
-      if (!order) return;
-      const now = new Date().toISOString();
-
-      // Receiving a PO adds a fresh batch into the destination facility's inventory!
+      const res = applyProcurementStatusChange(state, { orderId, nextStatus, actor, role });
+      if (!res.ok) return;
+      setState(res.state);
       if (nextStatus === 'Received') {
-        const refBatch = state.inventory.find(
-          (b) => b.facilityId === order.facilityId && b.medicineId === order.medicineId
-        ) || state.inventory.find((b) => b.medicineId === order.medicineId);
-
-        const newBatchNumber = `${order.medicineId.replace(/[^A-Z0-9]/g, '')}-PO${order.id.slice(-4)}`;
-        const receivedBatch = {
-          id: generateId('INV'),
-          medicineId: order.medicineId,
-          medicineName: order.medicineName,
-          category: refBatch?.category || 'Emergency & Critical Care',
-          manufacturer: refBatch?.manufacturer || 'Certified Supplier',
-          batchNumber: newBatchNumber,
-          quantity: order.quantity,
-          minThreshold: refBatch?.minThreshold || 20,
-          unit: order.unit,
-          manufacturingDate: addDaysISO(getTodayISO(), -14),
-          expiryDate: addDaysISO(getTodayISO(), 300),
-          facilityId: order.facilityId,
-          supplier: order.supplier,
-          avgDailyConsumption: refBatch?.avgDailyConsumption || 2.5,
-          leadTimeDays: refBatch?.leadTimeDays || 5,
-          unitCost: order.unitCost,
-          coldChainRequired: Boolean(refBatch?.coldChainRequired),
-          trendFactor: 1.0,
-        };
-
-        setState((prev) => ({
-          ...prev,
-          inventory: [receivedBatch, ...prev.inventory],
-          procurementOrders: prev.procurementOrders.map((o) =>
-            o.id === orderId ? { ...o, status: 'Received', updatedAt: now } : o
-          ),
-          transactions: [
-            {
-              id: generateId('TXN'),
-              timestamp: now,
-              type: 'Procurement Received',
-              facilityId: order.facilityId,
-              medicineId: order.medicineId,
-              medicineName: order.medicineName,
-              batchNumber: newBatchNumber,
-              delta: order.quantity,
-              resultingQty: order.quantity,
-              unit: order.unit,
-              actor,
-              note: `Received supplier order ${order.id} from ${order.supplier}`,
-            },
-            ...prev.transactions,
-          ],
-          auditLogs: [
-            {
-              id: generateId('AUD'),
-              timestamp: now,
-              actor,
-              role,
-              category: 'Procurement',
-              action: 'PO Received',
-              details: `Received ${order.id}: added ${order.quantity} ${order.unit} of ${order.medicineName} (Batch ${newBatchNumber}) to inventory.`,
-            },
-            ...prev.auditLogs,
-          ],
-        }));
-        addToast(`Received ${order.id} — ${order.quantity} ${order.unit} added to inventory!`, 'success', 'Stock Replenished');
-        return;
+        addToast(
+          `Received ${orderId} — ${res.order.quantity} ${res.order.unit} added to inventory!`,
+          'success',
+          'Stock Replenished'
+        );
+      } else {
+        addToast(`Purchase order ${orderId} marked as ${nextStatus}.`, 'info', 'Procurement Updated');
       }
-
-      setState((prev) => ({
-        ...prev,
-        procurementOrders: prev.procurementOrders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                status: nextStatus,
-                approvedBy: nextStatus === 'Approved' ? actor : o.approvedBy,
-                updatedAt: now,
-              }
-            : o
-        ),
-        auditLogs: [
-          {
-            id: generateId('AUD'),
-            timestamp: now,
-            actor,
-            role,
-            category: 'Procurement',
-            action: `PO ${nextStatus}`,
-            details: `Updated purchase order ${orderId} (${order.medicineName}) status to ${nextStatus}.`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
-      addToast(`Purchase order ${orderId} marked as ${nextStatus}.`, 'info', 'Procurement Updated');
     },
-    [actorInfo, addToast, state.inventory, state.procurementOrders]
+    [actorInfo, addToast, state]
   );
 
   // =========================================================================

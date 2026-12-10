@@ -29,7 +29,7 @@ describe('MedMesh Context-Aware AI Decision Assistant', () => {
     assert.ok(reply.headline.includes('Ceftriaxone') || reply.headline.includes('Medicine X'));
     assert.ok(reply.answer.includes('Facility A'));
     assert.ok(reply.table && reply.table.rows.length >= 3);
-    assert.ok(reply.actions.some((a) => a.path === '/app/redistribution'));
+    assert.ok(reply.actions.some((a) => a.path.startsWith('/app/redistribution')));
   });
 
   it('correctly distinguishes redistributable shortages vs procurement-only deficits', () => {
