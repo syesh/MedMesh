@@ -5,26 +5,46 @@ import { useApp } from '../context/AppContext';
 import { runAssistantQuery } from '../intelligence/assistant';
 
 const QUICK_PROMPTS = [
+  'What should I prioritize for my role?',
   'Which medicines are most likely to run out?',
   'Why is Medicine X at risk?',
   'What medicines should be redistributed?',
-  'Which batches are approaching expiry?',
+  'How is our 2–8°C cold-chain inventory?',
+  'How does the current simulation affect stockouts?',
   'Can Norepinephrine be resolved through redistribution?',
   'Compare Facility A and Facility B',
 ];
 
 export function AssistantPage() {
-  const { state, analytics, user } = useApp();
+  const { state, analytics, user, simulation, isSimulationActive, resetCounter } = useApp();
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState(() => [
     {
       id: 'welcome',
       sender: 'assistant',
-      payload: runAssistantQuery('network summary', state, analytics),
+      payload: runAssistantQuery('What should I prioritize for my role?', state, analytics, {
+        user,
+        simulation,
+      }),
     },
   ]);
 
   const endRef = useRef(null);
+
+  // Keep welcome context fresh whenever persona switches or demo resets
+  useEffect(() => {
+    setMessages([
+      {
+        id: `welcome-${user?.id || 'anon'}-${resetCounter}`,
+        sender: 'assistant',
+        payload: runAssistantQuery('What should I prioritize for my role?', state, analytics, {
+          user,
+          simulation,
+        }),
+      },
+    ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, resetCounter]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -33,7 +53,7 @@ export function AssistantPage() {
   const submitQuestion = (questionText) => {
     const clean = (questionText || '').trim();
     if (!clean) return;
-    const result = runAssistantQuery(clean, state, analytics);
+    const result = runAssistantQuery(clean, state, analytics, { user, simulation });
     setMessages((prev) => [
       ...prev,
       { id: `u-${Date.now()}`, sender: 'user', text: clean },
@@ -51,10 +71,18 @@ export function AssistantPage() {
 
   return (
     <div className="flex h-[calc(100dvh-7rem)] min-h-[520px] flex-col gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-slate-500">
-          Ask plain-language questions answered directly from live MedMesh inventory and forecasts.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+          <span>
+            Live supply intelligence
+            {user ? ` · ${user.role}` : ''}
+          </span>
+          {isSimulationActive && (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+              Simulating: {simulation.name}
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={() =>
@@ -62,7 +90,10 @@ export function AssistantPage() {
               {
                 id: `reset-${Date.now()}`,
                 sender: 'assistant',
-                payload: runAssistantQuery('network summary', state, analytics),
+                payload: runAssistantQuery('What should I prioritize for my role?', state, analytics, {
+                  user,
+                  simulation,
+                }),
               },
             ])
           }
@@ -110,10 +141,10 @@ export function AssistantPage() {
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-600 text-white">
                   <Bot className="h-[18px] w-[18px]" aria-hidden="true" />
                 </div>
-                <div className="min-w-0 max-w-full flex-1 space-y-3 rounded-2xl rounded-tl-sm border border-slate-200/75 bg-white p-4 sm:max-w-3xl sm:p-5">
+                <div className="min-w-0 max-w-full flex-1 space-y-3.5 rounded-2xl rounded-tl-sm border border-slate-200/80 bg-white p-5 sm:max-w-3xl sm:p-6">
                   <div>
-                    <h2 className="text-sm font-semibold text-navy-900">{p.headline}</h2>
-                    <p className="mt-1.5 text-xs leading-relaxed text-slate-600 sm:text-[13px]">{p.answer}</p>
+                    <h2 className="text-base font-bold text-navy-900">{p.headline}</h2>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">{p.answer}</p>
                   </div>
 
                   {p.metrics && p.metrics.length > 0 && (
@@ -143,7 +174,7 @@ export function AssistantPage() {
                         <thead>
                           <tr className="border-b border-slate-100 bg-[#F7F9FB] text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                             {p.table.headers.map((h) => (
-                              <th key={h} className="px-3 py-2">
+                              <th key={h} scope="col" className="px-3.5 py-2.5">
                                 {h}
                               </th>
                             ))}

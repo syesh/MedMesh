@@ -17,7 +17,7 @@ export function getRouteInfo(transportMatrix, facA, facB) {
   if (transportMatrix[key1]) return transportMatrix[key1];
   if (transportMatrix[key2]) return transportMatrix[key2];
   // Default fallback for newly added user facilities
-  return { hours: 6.0, distanceKm: 50, coldChain: true, cost: 220 };
+  return { hours: 6.0, distanceKm: 50, coldChain: true, cost: 2800 };
 }
 
 export function getBatchExpiryStatus(batch, today = getTodayISO()) {
@@ -51,10 +51,24 @@ export function getBatchStockStatus(batch, today = getTodayISO(), facilityUsable
   return 'Healthy';
 }
 
+export const DEFAULT_SIMULATION = {
+  name: 'Baseline (Live)',
+  demandMultiplier: 1.0,
+  supplierDelayDays: 0,
+  targetFacilityId: 'all',
+  categoryFilter: 'all',
+};
+
 /**
  * Compute comprehensive analytics across the entire platform from a single source of truth.
+ * Supports optional What-If stress simulation (demand multiplier + supplier lead-time delay).
  */
-export function computeIntelligence(state) {
+export function computeIntelligence(state, simulationInput = null) {
+  const simulation = { ...DEFAULT_SIMULATION, ...(simulationInput || {}) };
+  const demandMultiplierRaw = Math.max(0.5, Math.min(5.0, Number(simulation.demandMultiplier) || 1.0));
+  const supplierDelayDays = Math.max(0, Math.min(30, Math.round(Number(simulation.supplierDelayDays) || 0)));
+  const isSimulated = demandMultiplierRaw !== 1.0 || supplierDelayDays !== 0;
+
   const today = getTodayISO();
   const settings = state.settings || {};
   const safetyDays = Number(settings.safetyStockDays) || 10;
@@ -197,11 +211,21 @@ export function computeIntelligence(state) {
       demandTrendPct = avg30 > 0 ? ((avg7 - avg30) / avg30) * 100 : 0;
     }
 
+    // Apply What-If simulation demand multiplier selectively by facility & category
+    const simAppliesFacility =
+      simulation.targetFacilityId === 'all' || simulation.targetFacilityId === pos.facilityId;
+    const simAppliesCategory =
+      simulation.categoryFilter === 'all' || simulation.categoryFilter === pos.category;
+    const activeMultiplier = simAppliesFacility && simAppliesCategory ? demandMultiplierRaw : 1.0;
+
+    const effectiveLeadTimeDays = pos.leadTimeDays + supplierDelayDays;
+
     // Forecast daily burn rate: weighted blend (60% recent 7d + 40% 30d/base) to capture accelerating demand
-    const effectiveDailyConsumption =
-      hist.length >= 7
-        ? Number((avg7 * 0.6 + avg30 * 0.4).toFixed(2))
-        : Number(pos.baseAvgDailyConsumption.toFixed(2));
+    const baseEffectiveDaily =
+      hist.length >= 7 ? avg7 * 0.6 + avg30 * 0.4 : pos.baseAvgDailyConsumption;
+    const effectiveDailyConsumption = Number((baseEffectiveDaily * activeMultiplier).toFixed(2));
+    const simAvg7 = Number((avg7 * activeMultiplier).toFixed(2));
+    const simAvg30 = Number((avg30 * activeMultiplier).toFixed(2));
 
     const incoming = incomingByPair.get(pos.key) || { total: 0, poQty: 0, transferQty: 0, details: [] };
     const daysRemaining =
@@ -225,19 +249,28 @@ export function computeIntelligence(state) {
       urgencyScore = 76;
     } else if (
       daysRemaining <= elevatedDays ||
-      daysRemaining <= pos.leadTimeDays + 3 ||
+      daysRemaining <= effectiveLeadTimeDays + 3 ||
       pos.usableQuantity < pos.minThreshold
     ) {
       riskLevel = 'Elevated';
       urgencyScore = 52;
     }
 
-    // Target stock = (leadTime + safetyDays + 7-day cycle) * daily consumption, at least 1.5x minThreshold
+    // Target stock = (effectiveLeadTime + safetyDays + 7-day cycle) * daily consumption, at least 1.6x minThreshold
     const targetStock = Math.ceil(
-      Math.max(pos.minThreshold * 1.6, effectiveDailyConsumption * (pos.leadTimeDays + safetyDays + 7))
+      Math.max(pos.minThreshold * 1.6, effectiveDailyConsumption * (effectiveLeadTimeDays + safetyDays + 7))
     );
     const shortfall = Math.max(0, targetStock - (pos.usableQuantity + incoming.total));
     const suggestedReorderQty = riskLevel === 'Healthy' && shortfall < pos.minThreshold * 0.3 ? 0 : shortfall;
+
+    // Safety stock floor & 21-day depletion projection curve for Recharts forecast charts
+    const safetyStockUnits = Math.ceil(Math.max(pos.minThreshold, effectiveDailyConsumption * safetyDays));
+    const depletionSeries = Array.from({ length: 22 }, (_, dayIndex) => ({
+      day: dayIndex === 0 ? 'Today' : `D+${dayIndex}`,
+      dayIndex,
+      projectedStock: Math.max(0, Number((pos.usableQuantity - effectiveDailyConsumption * dayIndex).toFixed(1))),
+      safetyThreshold: safetyStockUnits,
+    }));
 
     // Surplus determination (usable stock comfortably above threshold + 16-day reserve)
     const reserveRequired = Math.ceil(Math.max(pos.minThreshold, effectiveDailyConsumption * (safetyDays + 6)));
@@ -252,11 +285,11 @@ export function computeIntelligence(state) {
 
     const explanationParts = [
       `Usable on-hand stock is ${pos.usableQuantity} ${pos.unit} (min threshold: ${pos.minThreshold} ${pos.unit}).`,
-      `Weighted daily burn rate is ${effectiveDailyConsumption} ${pos.unit}/day (7-day avg ${avg7.toFixed(1)}, 30-day avg ${avg30.toFixed(1)}; demand ${trendLabel.toLowerCase()}).`,
+      `Weighted daily burn rate is ${effectiveDailyConsumption} ${pos.unit}/day (7-day avg ${simAvg7.toFixed(1)}, 30-day avg ${simAvg30.toFixed(1)}; demand ${trendLabel.toLowerCase()}${activeMultiplier > 1 ? `, stressed ${activeMultiplier.toFixed(1)}x by active simulation` : ''}).`,
       daysRemaining < 365
         ? `At current velocity, stock will deplete in ${daysRemaining.toFixed(1)} days (est. ${estimatedStockoutDate}).`
         : 'Current stock covers long-term demand.',
-      `Supplier lead time is ${pos.leadTimeDays} days${incoming.total > 0 ? ` with ${incoming.total} ${pos.unit} already incoming` : ' with no incoming replenishment orders'}.`,
+      `Supplier lead time is ${effectiveLeadTimeDays} days${supplierDelayDays > 0 ? ` (base ${pos.leadTimeDays}d + ${supplierDelayDays}d simulated delay)` : ''}${incoming.total > 0 ? ` with ${incoming.total} ${pos.unit} already incoming` : ' with no incoming replenishment orders'}.`,
     ];
     if (pos.expiredQuantity > 0) {
       explanationParts.push(
@@ -264,13 +297,36 @@ export function computeIntelligence(state) {
       );
     }
 
+    const aiExplanation = {
+      rootCause:
+        riskLevel === 'Critical' || riskLevel === 'High'
+          ? `${pos.facilityCode} holds ${pos.usableQuantity} ${pos.unit} depleting at ${effectiveDailyConsumption} ${pos.unit}/day${activeMultiplier > 1 ? ` (${activeMultiplier.toFixed(1)}x simulated surge)` : ''}, leaving ${Number(daysRemaining.toFixed(1))} days vs. ${effectiveLeadTimeDays}-day supplier lead time.`
+          : `Usable stock (${pos.usableQuantity} ${pos.unit}) covers ${daysRemaining < 365 ? `${daysRemaining.toFixed(1)} days` : 'long-term demand'} against a ${safetyDays}-day safety buffer (${safetyStockUnits} ${pos.unit}).`,
+      affectedFacilities: [pos.facilityName],
+      riskImpact:
+        riskLevel === 'Critical'
+          ? `Imminent stockout in ${daysRemaining.toFixed(1)} days (est. ${estimatedStockoutDate}) — critical risk to ${pos.category.toLowerCase()} patient care.`
+          : riskLevel === 'High'
+            ? `Stock drops below safety floor within ${daysRemaining.toFixed(1)} days without proactive rebalancing.`
+            : riskLevel === 'Elevated'
+              ? `Approaching ${effectiveLeadTimeDays}-day supplier reorder window; schedule replenishment soon.`
+              : 'No immediate clinical disruption risk detected.',
+      recommendedAction:
+        riskLevel === 'Critical' || riskLevel === 'High'
+          ? `Check Smart Redistribution for surplus transfers first; if no network surplus exists, issue a purchase order for ${suggestedReorderQty} ${pos.unit} (${effectiveLeadTimeDays}d lead time).`
+          : 'Maintain standard monitoring and automated FEFO batch rotation.',
+    };
+
     return {
       ...pos,
-      avg7: Number(avg7.toFixed(2)),
-      avg30: Number(avg30.toFixed(2)),
+      leadTimeDays: effectiveLeadTimeDays,
+      baseLeadTimeDays: pos.leadTimeDays,
+      avg7: simAvg7,
+      avg30: simAvg30,
       demandTrendPct: Number(demandTrendPct.toFixed(1)),
       trendLabel,
       effectiveDailyConsumption,
+      activeMultiplier,
       incomingQty: incoming.total,
       incomingPoQty: incoming.poQty,
       incomingTransferQty: incoming.transferQty,
@@ -280,11 +336,14 @@ export function computeIntelligence(state) {
       riskLevel,
       urgencyScore,
       targetStock,
+      safetyStockUnits,
+      depletionSeries,
       suggestedReorderQty,
       reserveRequired,
       surplusQuantity,
       isShortageRisk: riskLevel === 'Critical' || riskLevel === 'High' || riskLevel === 'Elevated',
       explanation: explanationParts.join(' '),
+      aiExplanation,
       history: hist,
     };
   });
@@ -507,13 +566,27 @@ export function computeIntelligence(state) {
           `${recipient.facilityCode} has only ${recipient.usableQuantity} ${recipient.unit} remaining (${recipient.daysRemaining} days at ${recipient.effectiveDailyConsumption}/day), triggering a ${recipient.riskLevel.toLowerCase()} stockout risk.`,
           `${cand.donor.facilityCode} holds ${cand.donor.usableQuantity} ${recipient.unit} (${donorAvailSurplus} surplus above its ${cand.donor.reserveRequired}-unit safety reserve).`,
           preventsExpiryWastage
-            ? `FEFO engine selected Batch ${batch.batchNumber} expiring in ${batch.daysUntilExpiry} days — transferring ${recommendedQty} ${recipient.unit} (${cand.route.hours}h transit) ensures full consumption before expiry and avoids ~$${estimatedWastageSaved} in wastage.`
+            ? `FEFO engine selected Batch ${batch.batchNumber} expiring in ${batch.daysUntilExpiry} days — transferring ${recommendedQty} ${recipient.unit} (${cand.route.hours}h transit) ensures full consumption before expiry and avoids ~₹${estimatedWastageSaved.toLocaleString('en-IN')} in wastage.`
             : `Selected Batch ${batch.batchNumber} (${batch.daysUntilExpiry}d shelf life, ${cand.route.hours}h transit) safely exceeds the ${minPostTransitShelfDays}-day post-transit shelf-life threshold.`,
         ].join(' ');
 
         const expectedImpact = `Eliminates immediate ${recipient.facilityCode} shortage (+${runwayAddedDays} days runway → ${newDestDaysRemaining} days total)${
-          preventsExpiryWastage ? ` & rescues ${recommendedQty} near-expiry ${recipient.unit} (~$${estimatedWastageSaved} saved)` : ''
+          preventsExpiryWastage ? ` & rescues ${recommendedQty} near-expiry ${recipient.unit} (~₹${estimatedWastageSaved.toLocaleString('en-IN')} saved)` : ''
         }.`;
+
+        const donorDaysAfter =
+          cand.donor.effectiveDailyConsumption > 0
+            ? Number(
+                (Math.max(0, cand.donor.usableQuantity - recommendedQty) / cand.donor.effectiveDailyConsumption).toFixed(1)
+              )
+            : 999;
+
+        const aiExplanation = {
+          rootCause: `${recipient.facilityCode} holds ${recipient.usableQuantity} ${recipient.unit} (${recipient.daysRemaining}d left at ${recipient.effectiveDailyConsumption}/day) while ${cand.donor.facilityCode} holds ${cand.donor.usableQuantity} ${recipient.unit} (+${donorAvailSurplus} transferable surplus above safety reserve).`,
+          affectedFacilities: [cand.donor.facilityName, recipient.facilityName],
+          riskImpact: expectedImpact,
+          recommendedAction: `Dispatch ${recommendedQty} ${recipient.unit} of Batch ${batch.batchNumber} (${batch.daysUntilExpiry}d shelf life) from ${cand.donor.facilityCode} → ${recipient.facilityCode} (${cand.route.hours}h transit, ${cand.route.distanceKm} km${recipient.coldChainRequired ? ', validated 2–8°C cold-chain' : ''}).`,
+        };
 
         if (!isRejected) {
           redistributionProposals.push({
@@ -528,7 +601,10 @@ export function computeIntelligence(state) {
             sourceFacilityName: cand.donor.facilityName,
             sourceFacilityCode: cand.donor.code || cand.donor.facilityCode,
             sourceAvailableStock: cand.donor.usableQuantity,
+            sourceDailyConsumption: cand.donor.effectiveDailyConsumption,
+            sourceReserveRequired: cand.donor.reserveRequired,
             sourceSurplusStock: donorAvailSurplus,
+            donorDaysAfter,
             destinationFacilityId: recipient.facilityId,
             destinationFacilityName: recipient.facilityName,
             destinationFacilityCode: recipient.code || recipient.facilityCode,
@@ -541,6 +617,7 @@ export function computeIntelligence(state) {
             batchExpiryDate: batch.expiryDate,
             batchDaysUntilExpiry: batch.daysUntilExpiry,
             recommendedQty,
+            maxTransferableQty: Math.min(batchAvail, donorAvailSurplus),
             estimatedDeliveryHours: cand.route.hours,
             distanceKm: cand.route.distanceKm,
             estimatedTransportCost: cand.route.cost,
@@ -552,6 +629,7 @@ export function computeIntelligence(state) {
             priority,
             rationale,
             expectedImpact,
+            aiExplanation,
             coldChainRequired: recipient.coldChainRequired,
           });
 
@@ -627,10 +705,21 @@ export function computeIntelligence(state) {
       const avoidedSpend = Number((coveredByRedistribution * pos.unitCost).toFixed(2));
 
       const explanation = fullyResolvedByRedistribution
-        ? `Do not issue a new purchase order yet: ${coveredByRedistribution} ${pos.unit} can be redistributed internally from a surplus facility, extending runway to ${projectedRunwayWithRedist} days and avoiding ~$${avoidedSpend} in procurement spend.`
+        ? `Do not issue a new purchase order yet: ${coveredByRedistribution} ${pos.unit} can be redistributed internally from a surplus facility, extending runway to ${projectedRunwayWithRedist} days and avoiding ~₹${avoidedSpend.toLocaleString('en-IN')} in procurement spend.`
         : coveredByRedistribution > 0
           ? `Internal redistribution covers ${coveredByRedistribution} ${pos.unit}, leaving a net gap of ${recommendedOrderQty} ${pos.unit}. Order by ${recommendedReorderDate} (${pos.leadTimeDays}d supplier lead time).`
           : `No network facility holds transferable surplus for ${pos.medicineName}. Immediate external procurement of ${recommendedOrderQty} ${pos.unit} from ${pos.supplier} (${pos.leadTimeDays}d lead time) is required to prevent stockout on ${pos.estimatedStockoutDate || 'near term'}.`;
+
+      const aiExplanation = {
+        rootCause: `${pos.facilityCode} has ${pos.usableQuantity} ${pos.unit} (${pos.daysRemaining}d runway at ${pos.effectiveDailyConsumption}/day) with a ${pos.leadTimeDays}-day lead time from ${pos.supplier}.`,
+        affectedFacilities: [pos.facilityName],
+        riskImpact: fullyResolvedByRedistribution
+          ? `Internal transfer avoids ~₹${avoidedSpend.toLocaleString('en-IN')} in external spend and restores runway to ${projectedRunwayWithRedist} days.`
+          : `Unmet gap of ${recommendedOrderQty} ${pos.unit} risks stockout around ${pos.estimatedStockoutDate || 'near term'} if not ordered by ${recommendedReorderDate}.`,
+        recommendedAction: fullyResolvedByRedistribution
+          ? `Approve internal redistribution (${coveredByRedistribution} ${pos.unit}) instead of issuing a new external PO.`
+          : `Issue ${urgencyLevel} purchase order for ${recommendedOrderQty} ${pos.unit} (₹${estimatedCost.toLocaleString('en-IN')}) to ${pos.supplier} by ${recommendedReorderDate}.`,
+      };
 
       return {
         id: `PROC-${pos.facilityId}-${pos.medicineId}`,
@@ -659,6 +748,7 @@ export function computeIntelligence(state) {
         urgencyLevel,
         fullyResolvedByRedistribution,
         explanation,
+        aiExplanation,
       };
     })
     .filter((rec) => rec.recommendedOrderQty > 0 || rec.fullyResolvedByRedistribution)
@@ -860,7 +950,7 @@ export function computeIntelligence(state) {
       type: 'redistribution',
       severity: 'high',
       title: `Priority Redistribution Saves Stockout & Expiry`,
-      summary: `Moving ${top.recommendedQty} ${top.unit} of ${top.medicineName} (Batch ${top.batchNumber}) from ${top.sourceFacilityCode} to ${top.destinationFacilityCode} adds +${top.runwayAddedDays} days of runway in ${top.estimatedDeliveryHours}h${top.preventsExpiryWastage ? ` and rescues ~$${top.estimatedWastageSaved} in near-expiry stock` : ''}.`,
+      summary: `Moving ${top.recommendedQty} ${top.unit} of ${top.medicineName} (Batch ${top.batchNumber}) from ${top.sourceFacilityCode} to ${top.destinationFacilityCode} adds +${top.runwayAddedDays} days of runway in ${top.estimatedDeliveryHours}h${top.preventsExpiryWastage ? ` and rescues ~₹${top.estimatedWastageSaved.toLocaleString('en-IN')} in near-expiry stock` : ''}.`,
       actionPath: '/app/redistribution',
       actionLabel: 'Review & Approve',
     });
@@ -889,12 +979,47 @@ export function computeIntelligence(state) {
     });
   }
   const avoidedProcTotal = procurementRecommendations.reduce((s, r) => s + r.avoidedSpend, 0);
+
+  // Live Network Resilience Index (0-100) + Rescued Expiry Wastage Metrics
+  const healthyPositionCount = stockoutPositions.filter((p) => p.riskLevel === 'Healthy').length;
+  const avgFacilityHealth =
+    facilitySummaries.filter((f) => f.status === 'Active').length > 0
+      ? facilitySummaries
+          .filter((f) => f.status === 'Active')
+          .reduce((sum, f) => sum + f.healthScore, 0) /
+        facilitySummaries.filter((f) => f.status === 'Active').length
+      : 100;
+  const healthyRatioScore =
+    stockoutPositions.length > 0 ? (healthyPositionCount / stockoutPositions.length) * 100 : 100;
+  const networkResilienceIndex = Math.round(
+    Math.max(
+      25,
+      Math.min(
+        100,
+        avgFacilityHealth * 0.65 + healthyRatioScore * 0.35 + (criticalShortageCount === 0 ? 8 : 0)
+      )
+    )
+  );
+
+  const completedTransferList = (state.transfers || []).filter((t) => t.status === 'Completed');
+  const rescuedExpiryUnits = completedTransferList.reduce(
+    (sum, t) => sum + (Number(t.rescuedExpiryUnits) || 0),
+    0
+  );
+  const rescuedExpiryValue = completedTransferList.reduce(
+    (sum, t) => sum + (Number(t.rescuedExpiryValue) || 0),
+    0
+  );
+  const potentialRescuableUnits = redistributionProposals
+    .filter((p) => p.preventsExpiryWastage)
+    .reduce((sum, p) => sum + p.recommendedQty, 0);
+
   if (avoidedProcTotal > 0) {
     aiInsights.push({
       id: 'INS-SAVINGS',
       type: 'savings',
       severity: 'positive',
-      title: `Redistribution-First Strategy Cuts Spend by $${avoidedProcTotal.toLocaleString()}`,
+      title: `Redistribution-First Strategy Cuts Spend by ₹${avoidedProcTotal.toLocaleString('en-IN')}`,
       summary: `${redistributionProposals.length} active redistribution matches cover immediate clinical gaps before triggering external supplier purchase orders.`,
       actionPath: '/app/procurement',
       actionLabel: 'View Procurement Impact',
@@ -903,6 +1028,8 @@ export function computeIntelligence(state) {
 
   return {
     today,
+    simulation,
+    isSimulated,
     enrichedBatches,
     stockoutPositions,
     expiryBuckets,
@@ -930,11 +1057,15 @@ export function computeIntelligence(state) {
       totalProjectedWastageCost,
       pendingRedistributions: redistributionProposals.length,
       activeTransfers: (state.transfers || []).filter((t) => t.status === 'Pending Dispatch' || t.status === 'In Transit').length,
-      completedTransfers: (state.transfers || []).filter((t) => t.status === 'Completed').length,
+      completedTransfers: completedTransferList.length,
       procurementRequirements: procurementRequiredList.length,
       criticalAlertsCount: notifications.filter((n) => n.severity === 'Critical').length,
       unreadNotificationsCount: notifications.filter((n) => !n.read).length,
       avoidedProcurementSpend: avoidedProcTotal,
+      networkResilienceIndex,
+      rescuedExpiryUnits,
+      rescuedExpiryValue,
+      potentialRescuableUnits,
     },
   };
 }

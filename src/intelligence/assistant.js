@@ -8,12 +8,12 @@ import { formatCurrency, formatDate, formatNumber } from '../utils/format.js';
  */
 
 export const SUGGESTED_PROMPTS = [
+  'What should I prioritize for my role?',
   'Which medicines are most likely to run out?',
   'Why is Medicine X at risk?',
   'What medicines should be redistributed right now?',
-  'Which facilities currently have surplus inventory?',
+  'How is our 2–8°C cold-chain inventory?',
   'Which batches are approaching expiry?',
-  'What should be procured this week?',
   'Can the Norepinephrine shortage be resolved through redistribution?',
   'Compare inventory between Facility A and Facility B',
 ];
@@ -73,12 +73,201 @@ function findMentionedFacilities(text, facilities) {
   return matched;
 }
 
-export function runAssistantQuery(rawQuestion, state, analytics) {
+export function runAssistantQuery(rawQuestion, state, analytics, context = {}) {
   const question = (rawQuestion || '').trim();
   const lower = question.toLowerCase();
+  const user = context?.user || null;
+  const simulation = context?.simulation || analytics?.simulation || null;
+  const isSimActive = Boolean(
+    simulation && (simulation.demandMultiplier !== 1.0 || simulation.supplierDelayDays > 0)
+  );
 
   const mentionedFacilities = findMentionedFacilities(question, state.facilities);
   const mentionedMed = findMentionedMedicine(question, analytics.stockoutPositions);
+
+  // 0A. ROLE & USER-CONTEXT PERSONALIZED PRIORITIES
+  if (
+    lower.includes('my role') ||
+    lower.includes('my facility') ||
+    lower.includes('priorit') ||
+    lower.includes('focus on') ||
+    lower.includes('what should i do')
+  ) {
+    const assignedFac = user?.facilityId
+      ? analytics.facilitySummaries.find((f) => f.id === user.facilityId)
+      : null;
+
+    if (assignedFac) {
+      const facShortages = analytics.stockoutPositions
+        .filter((p) => p.facilityId === assignedFac.id && p.isShortageRisk)
+        .sort((a, b) => a.daysRemaining - b.daysRemaining);
+      const facInbound = analytics.redistributionProposals.filter(
+        (p) => p.destinationFacilityId === assignedFac.id
+      );
+      const facOutbound = analytics.redistributionProposals.filter(
+        (p) => p.sourceFacilityId === assignedFac.id
+      );
+      const facExpiring = analytics.atRiskExpiryBatches.filter(
+        (b) => b.facilityId === assignedFac.id && (b.isExpired || b.daysUntilExpiry <= 30)
+      );
+
+      return {
+        headline: `Personalized Action Plan for ${user.name} (${user.role} · ${assignedFac.code})`,
+        answer: `Scoped to your assigned site, ${assignedFac.shortName} (Health Score ${assignedFac.healthScore}/100): there are ${facShortages.length} shortage risk(s), ${facInbound.length} inbound transfer match(es), ${facOutbound.length} outbound surplus transfer(s), and ${facExpiring.length} expired/near-expiry batch(es).${isSimActive ? ` Active simulation (${simulation.name}) is factored into these numbers.` : ''}`,
+        metrics: [
+          { label: `${assignedFac.code} Health`, value: `${assignedFac.healthScore}/100`, tone: assignedFac.healthScore < 70 ? 'critical' : 'positive' },
+          { label: 'Site Shortages', value: String(facShortages.length), tone: facShortages.length > 0 ? 'critical' : 'positive' },
+          { label: 'Transfer Matches', value: String(facInbound.length + facOutbound.length), tone: 'info' },
+          { label: 'Expiry Alerts', value: String(facExpiring.length), tone: facExpiring.length > 0 ? 'warning' : 'neutral' },
+        ],
+        table:
+          facShortages.length > 0
+            ? {
+                headers: ['Medicine', 'Stock', 'Runway', 'Risk', 'Next Step'],
+                rows: facShortages.slice(0, 5).map((p) => {
+                  const match = facInbound.find((m) => m.medicineId === p.medicineId);
+                  return [
+                    p.medicineName,
+                    `${p.usableQuantity} ${p.unit}`,
+                    `${p.daysRemaining}d`,
+                    p.riskLevel,
+                    match ? `Receive ${match.recommendedQty} from ${match.sourceFacilityCode}` : `Order ${p.suggestedReorderQty} ${p.unit}`,
+                  ];
+                }),
+              }
+            : null,
+        calculations: [
+          `Context Applied: ${user.role} (${user.title || assignedFac.shortName}).`,
+          ...(isSimActive ? [`What-If Stress Active: ${simulation.demandMultiplier.toFixed(1)}x demand, +${simulation.supplierDelayDays}d supplier delay.`] : []),
+        ],
+        actions: [
+          { label: 'Review Redistributions', path: '/app/redistribution' },
+          { label: 'Inspect Site Stockouts', path: '/app/stockouts' },
+          { label: 'Open Expiry Monitor', path: '/app/expiry' },
+        ],
+      };
+    }
+
+    // System Admin / Network-Wide Executive Priorities
+    const topProp = analytics.redistributionProposals[0];
+    const urgentProc = analytics.procurementRequiredList[0];
+    return {
+      headline: `Executive Network Priorities (${user?.role || 'System Administrator'})`,
+      answer: `Network Resilience Index is ${analytics.kpis.networkResilienceIndex}/100 across ${analytics.kpis.totalFacilities} active facilities. Priority #1: ${topProp ? `Approve ${topProp.recommendedQty} ${topProp.unit} ${topProp.medicineName} transfer (${topProp.sourceFacilityCode} → ${topProp.destinationFacilityCode})` : 'All redistribution matches handled'}. Priority #2: ${urgentProc ? `Order ${urgentProc.recommendedOrderQty} ${urgentProc.unit} ${urgentProc.medicineName} for ${urgentProc.facilityCode}` : 'No urgent external POs'}. Priority #3: Quarantine ${analytics.kpis.expiredBatchCount} expired batch(es).${isSimActive ? ` Note: What-If simulation "${simulation.name}" is active.` : ''}`,
+      metrics: [
+        { label: 'Resilience Index', value: `${analytics.kpis.networkResilienceIndex}/100`, tone: analytics.kpis.networkResilienceIndex >= 80 ? 'positive' : 'warning' },
+        { label: 'Critical Shortages', value: String(analytics.kpis.criticalShortageCount), tone: analytics.kpis.criticalShortageCount > 0 ? 'critical' : 'positive' },
+        { label: 'Ready Transfers', value: String(analytics.kpis.pendingRedistributions), tone: 'positive' },
+        { label: 'Avoided Spend', value: formatCurrency(analytics.kpis.avoidedProcurementSpend), tone: 'positive' },
+      ],
+      table:
+        analytics.redistributionProposals.length > 0
+          ? {
+              headers: ['Top Transfer', 'Route', 'Qty', 'Impact'],
+              rows: analytics.redistributionProposals.slice(0, 4).map((p) => [
+                p.medicineName,
+                `${p.sourceFacilityCode} → ${p.destinationFacilityCode}`,
+                `${p.recommendedQty} ${p.unit}`,
+                `+${p.runwayAddedDays}d runway`,
+              ]),
+            }
+          : null,
+      calculations: [
+        `Context Applied: ${user?.role || 'System Administrator'} (network-wide oversight).`,
+        'Decision Rule: Resolve localized stockouts via FEFO redistribution first, procure externally only for network-wide deficits, and quarantine expired stock immediately.',
+      ],
+      actions: [
+        { label: 'Open Redistribution Hub', path: '/app/redistribution' },
+        { label: 'Run What-If Simulator', path: '/app/simulator' },
+        { label: 'Open Procurement Plan', path: '/app/procurement' },
+      ],
+    };
+  }
+
+  // 0B. WHAT-IF SIMULATION / STRESS TEST DIAGNOSTICS
+  if (lower.includes('simulat') || lower.includes('what-if') || lower.includes('what if') || lower.includes('stress') || lower.includes('spike') || lower.includes('delay')) {
+    const topRisks = analytics.stockoutPositions.filter((p) => p.riskLevel === 'Critical' || p.riskLevel === 'High').slice(0, 5);
+    return {
+      headline: isSimActive
+        ? `Active Simulation Impact: ${simulation.name}`
+        : 'What-If Stress Simulator (Currently at 1.0x Baseline)',
+      answer: isSimActive
+        ? `Under "${simulation.name}" (${simulation.demandMultiplier.toFixed(1)}x demand multiplier, +${simulation.supplierDelayDays}d supplier delay), the network shows ${analytics.kpis.criticalShortageCount} critical stockouts, ${analytics.kpis.pendingRedistributions} transfer matches, and ${analytics.kpis.procurementRequirements} external purchase requirements (Resilience Index: ${analytics.kpis.networkResilienceIndex}/100).`
+        : `No stress scenario is currently active (running at live 1.0x demand and 0d supplier delay). Open the What-If Simulator to test a 2x Flu Spike at Facility A, a 5-Day Supplier Delay, or a Cold-Chain Biologic Surge in real time.`,
+      metrics: [
+        { label: 'Demand Multiplier', value: `${(simulation?.demandMultiplier ?? 1).toFixed(1)}x`, tone: isSimActive ? 'warning' : 'neutral' },
+        { label: 'Supplier Delay', value: `+${simulation?.supplierDelayDays ?? 0}d`, tone: (simulation?.supplierDelayDays ?? 0) > 0 ? 'warning' : 'neutral' },
+        { label: 'Critical Stockouts', value: String(analytics.kpis.criticalShortageCount), tone: analytics.kpis.criticalShortageCount > 0 ? 'critical' : 'positive' },
+        { label: 'Resilience Index', value: `${analytics.kpis.networkResilienceIndex}/100`, tone: 'info' },
+      ],
+      table:
+        topRisks.length > 0
+          ? {
+              headers: ['Medicine', 'Facility', 'Sim Burn', 'Runway', 'Risk'],
+              rows: topRisks.map((p) => [
+                p.medicineName,
+                p.facilityCode,
+                `${p.effectiveDailyConsumption}/d`,
+                `${p.daysRemaining}d`,
+                p.riskLevel,
+              ]),
+            }
+          : null,
+      calculations: [
+        'Simulated Daily Burn = (60% 7-day avg + 40% 30-day avg) × Demand Multiplier.',
+        'Effective Supplier Lead Time = Base Lead Time + Simulated Supplier Delay.',
+      ],
+      actions: [
+        { label: 'Open What-If Simulator', path: '/app/simulator' },
+        { label: 'Review Mitigation Transfers', path: '/app/redistribution' },
+      ],
+    };
+  }
+
+  // 0C. COLD-CHAIN (2-8°C) DIAGNOSTICS
+  if (lower.includes('cold') || lower.includes('2–8') || lower.includes('2-8') || lower.includes('refrigerat')) {
+    const coldPositions = analytics.stockoutPositions
+      .filter((p) => p.coldChainRequired)
+      .sort((a, b) => a.daysRemaining - b.daysRemaining);
+    const coldCritical = coldPositions.filter((p) => p.riskLevel === 'Critical' || p.riskLevel === 'High');
+    const nonColdFacilities = state.facilities.filter((f) => f.status === 'Active' && !f.coldChainCapable);
+    const coldProposals = analytics.redistributionProposals.filter((p) => p.coldChainRequired);
+
+    return {
+      headline: `Cold-Chain (2–8°C) Supply Status: ${coldCritical.length} High/Critical Alert(s)`,
+      answer: `MedMesh monitors ${coldPositions.length} cold-chain medicine positions across the network. ${coldCritical.length} require attention, with ${coldProposals.length} temperature-verified transfer match(es). ${
+        nonColdFacilities.length > 0
+          ? `${nonColdFacilities.map((f) => f.code).join(', ')} lacks cold-chain refrigeration and is automatically excluded from cold-chain transfer routes.`
+          : 'All active facilities are cold-chain certified.'
+      }`,
+      metrics: [
+        { label: 'Cold-Chain Positions', value: String(coldPositions.length), tone: 'info' },
+        { label: 'High/Critical Risk', value: String(coldCritical.length), tone: coldCritical.length > 0 ? 'critical' : 'positive' },
+        { label: 'Verified Transfers', value: String(coldProposals.length), tone: 'positive' },
+        { label: 'Blocked Routes', value: String(analytics.blockedRedistributions.length), tone: 'warning' },
+      ],
+      table:
+        coldPositions.length > 0
+          ? {
+              headers: ['Medicine', 'Facility', 'Stock', 'Runway', 'Status'],
+              rows: coldPositions.slice(0, 6).map((p) => [
+                p.medicineName,
+                p.facilityCode,
+                `${p.usableQuantity} ${p.unit}`,
+                `${p.daysRemaining}d`,
+                p.riskLevel,
+              ]),
+            }
+          : null,
+      calculations: [
+        'Cold-Chain Guard: Transfers of temperature-sensitive medicines require both a cold-chain courier route and a cold-chain-capable destination facility.',
+      ],
+      actions: [
+        { label: 'Filter Cold-Chain Transfers', path: '/app/redistribution' },
+        { label: 'Inspect Facilities', path: '/app/facilities' },
+      ],
+    };
+  }
 
   // 1. COMPARE TWO FACILITIES
   if (
@@ -477,10 +666,12 @@ export function runAssistantQuery(rawQuestion, state, analytics) {
 
   // 9. DEFAULT EXECUTIVE NETWORK BRIEFING
   return {
-    headline: 'MedMesh Live Network Supply Summary',
-    answer: `Across ${analytics.kpis.totalFacilities} active healthcare facilities tracking ${analytics.kpis.totalMedicinesTracked} medicines (${formatNumber(analytics.kpis.totalAvailableInventory)} usable units), there are currently ${analytics.kpis.criticalShortageCount} critical stockout risks, ${analytics.kpis.approachingExpiryCount} batches expiring within 30 days, ${analytics.kpis.pendingRedistributions} actionable redistribution matches, and ${analytics.kpis.procurementRequirements} external procurement requirements. Ask about a specific medicine (e.g., "Why is Medicine X at risk?"), expiry risks, surplus sites, or facility comparisons.`,
+    headline: isSimActive
+      ? `MedMesh Simulated Network Summary (${simulation.name})`
+      : 'MedMesh Live Network Supply Summary',
+    answer: `Across ${analytics.kpis.totalFacilities} active healthcare facilities (Resilience Index ${analytics.kpis.networkResilienceIndex}/100) tracking ${analytics.kpis.totalMedicinesTracked} medicines (${formatNumber(analytics.kpis.totalAvailableInventory)} usable units), there are currently ${analytics.kpis.criticalShortageCount} critical stockout risks, ${analytics.kpis.approachingExpiryCount} batches expiring within 30 days, ${analytics.kpis.pendingRedistributions} actionable redistribution matches, and ${analytics.kpis.procurementRequirements} external procurement requirements.${user ? ` Signed in as ${user.name} (${user.role}).` : ''} Ask about your role priorities, Medicine X, cold-chain stock, expiry risks, or facility comparisons.`,
     metrics: [
-      { label: 'Active Facilities', value: String(analytics.kpis.totalFacilities), tone: 'info' },
+      { label: 'Resilience Index', value: `${analytics.kpis.networkResilienceIndex}/100`, tone: analytics.kpis.networkResilienceIndex >= 80 ? 'positive' : 'warning' },
       { label: 'Critical Shortages', value: String(analytics.kpis.criticalShortageCount), tone: 'critical' },
       { label: 'Redistribution Matches', value: String(analytics.kpis.pendingRedistributions), tone: 'positive' },
       { label: 'Procurement Needs', value: String(analytics.kpis.procurementRequirements), tone: 'warning' },
@@ -488,11 +679,12 @@ export function runAssistantQuery(rawQuestion, state, analytics) {
     table: null,
     calculations: [
       'All metrics are computed live from your local persistent MedMesh inventory store.',
+      ...(isSimActive ? [`Simulation Active: ${simulation.demandMultiplier.toFixed(1)}x demand · +${simulation.supplierDelayDays}d lead-time delay.`] : []),
     ],
     actions: [
       { label: 'Go to Dashboard', path: '/app/dashboard' },
       { label: 'Review Redistributions', path: '/app/redistribution' },
-      { label: 'Inspect Stockouts', path: '/app/stockouts' },
+      { label: 'Open What-If Simulator', path: '/app/simulator' },
     ],
   };
 }

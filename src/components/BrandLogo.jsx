@@ -5,7 +5,9 @@ export function BrandLogo({ dark = false, compact = false, className = '' }) {
     <div className={`inline-flex items-center gap-2.5 select-none ${className}`}>
       <div
         className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
-          dark ? 'bg-teal-500 text-navy-950' : 'bg-navy-900 text-teal-400'
+          dark
+            ? 'bg-gradient-to-br from-teal-400 to-cyan-500 text-navy-950'
+            : 'bg-gradient-to-br from-navy-900 to-navy-700 text-teal-300 shadow-sm'
         }`}
         aria-hidden="true"
       >

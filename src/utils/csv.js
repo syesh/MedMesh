@@ -1,14 +1,25 @@
 /**
  * CSV serialization, download trigger, and RFC-4180 compliant parser for imports/exports.
+ * Includes spreadsheet formula-injection sanitization (CWE-1236) on exported cells.
  */
+
+const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+const MAX_IMPORT_ROWS = 500;
+
+export function sanitizeFormulaCell(str) {
+  if (!str) return '';
+  // Guard against Excel/Sheets formula injection while preserving plain negative numbers
+  if (/^-\d+(\.\d+)?$/.test(str)) return str;
+  return FORMULA_TRIGGER_RE.test(str) ? `'${str}` : str;
+}
 
 export function escapeCSVCell(value) {
   if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
+  const safeStr = sanitizeFormulaCell(String(value));
+  if (/[",\n\r]/.test(safeStr)) {
+    return `"${safeStr.replace(/"/g, '""')}"`;
   }
-  return str;
+  return safeStr;
 }
 
 export function objectsToCSV(rows, columns) {
@@ -85,7 +96,7 @@ export function parseCSV(text) {
   if (rows.length < 2) return { headers: rows[0] || [], records: [] };
 
   const headers = rows[0].map((h) => h.trim());
-  const records = rows.slice(1).map((values) => {
+  const records = rows.slice(1, MAX_IMPORT_ROWS + 1).map((values) => {
     const obj = {};
     headers.forEach((h, idx) => {
       obj[h] = values[idx] !== undefined ? values[idx] : '';

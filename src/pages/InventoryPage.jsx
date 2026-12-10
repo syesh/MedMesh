@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowUpDown,
   Download,
@@ -26,16 +27,16 @@ const buildEmptyBatch = (facilityId) => ({
   category: 'Antibiotics',
   manufacturer: '',
   batchNumber: '',
-  quantity: 50,
-  minThreshold: 20,
+  quantity: '',
+  minThreshold: '',
   unit: 'vials',
   manufacturingDate: addDaysISO(getTodayISO(), -30),
   expiryDate: addDaysISO(getTodayISO(), 180),
   facilityId: facilityId || 'FAC-A',
-  supplier: 'Apex Clinical Supply',
-  avgDailyConsumption: 3,
+  supplier: '',
+  avgDailyConsumption: '',
   leadTimeDays: 5,
-  unitCost: 20,
+  unitCost: '',
   coldChainRequired: false,
 });
 
@@ -51,9 +52,20 @@ export function InventoryPage() {
     addToast,
   } = useApp();
 
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialFacility = searchParams.get('facility') || 'ALL';
+
   const [searchTerm, setSearchTerm] = useState('');
-  const [facilityFilter, setFacilityFilter] = useState('ALL');
+  const [facilityFilter, setFacilityFilter] = useState(initialFacility);
   const [statusFilter, setStatusFilter] = useState('ALL');
+
+  useEffect(() => {
+    const paramFac = searchParams.get('facility');
+    if (paramFac) {
+      setFacilityFilter(paramFac);
+      setPage(1);
+    }
+  }, [searchParams]);
   const [sortBy, setSortBy] = useState('expiryDate');
   const [sortDir, setSortDir] = useState('asc');
   const [page, setPage] = useState(1);
@@ -64,9 +76,9 @@ export function InventoryPage() {
   const [formError, setFormError] = useState('');
 
   const [adjustTarget, setAdjustTarget] = useState(null);
-  const [adjustDelta, setAdjustDelta] = useState('10');
+  const [adjustDelta, setAdjustDelta] = useState('');
   const [adjustMode, setAdjustMode] = useState('add');
-  const [adjustReason, setAdjustReason] = useState('Pharmacy stock update');
+  const [adjustReason, setAdjustReason] = useState('');
   const [adjustError, setAdjustError] = useState('');
 
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -167,13 +179,21 @@ export function InventoryPage() {
       setFormError('Quantity cannot be negative.');
       return;
     }
-    if (form.expiryDate < form.manufacturingDate) {
-      setFormError('Expiry date must be after manufacturing date.');
+    if (!form.expiryDate) {
+      setFormError('Expiry date is required.');
       return;
     }
 
-    if (editingBatch) updateInventoryBatch(editingBatch.id, form);
-    else addInventoryBatch(form);
+    const normalizedForm = {
+      ...form,
+      manufacturingDate:
+        form.manufacturingDate && form.manufacturingDate <= form.expiryDate
+          ? form.manufacturingDate
+          : addDaysISO(form.expiryDate, -180),
+    };
+
+    if (editingBatch) updateInventoryBatch(editingBatch.id, normalizedForm);
+    else addInventoryBatch(normalizedForm);
     setBatchModalOpen(false);
   };
 
@@ -277,8 +297,15 @@ export function InventoryPage() {
                 aria-label="Filter by facility"
                 value={facilityFilter}
                 onChange={(e) => {
-                  setFacilityFilter(e.target.value);
+                  const val = e.target.value;
+                  setFacilityFilter(val);
                   setPage(1);
+                  if (val === 'ALL') {
+                    searchParams.delete('facility');
+                    setSearchParams(searchParams, { replace: true });
+                  } else {
+                    setSearchParams({ facility: val }, { replace: true });
+                  }
                 }}
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
               >
@@ -334,32 +361,32 @@ export function InventoryPage() {
         ) : (
           <>
             <div tabIndex={0} role="region" aria-label="Medicine inventory table" className="mm-table-region">
-              <table className="text-left text-xs">
+              <table className="text-left text-sm">
                 <thead>
-                  <tr className="border-b border-slate-100 bg-[#F7F9FB] text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    <th className="px-5 py-3">
+                  <tr className="border-b border-slate-100 bg-[#F7F9FB] text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <th scope="col" className="px-6 py-3.5">
                       <button type="button" onClick={() => toggleSort('medicineName')} className="inline-flex items-center gap-1 hover:text-navy-900">
-                        Medicine <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+                        Medicine <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </th>
-                    <th className="px-4 py-3">Batch</th>
-                    <th className="px-4 py-3">
+                    <th scope="col" className="px-4 py-3.5">Batch</th>
+                    <th scope="col" className="px-4 py-3.5">
                       <button type="button" onClick={() => toggleSort('facilityCode')} className="inline-flex items-center gap-1 hover:text-navy-900">
-                        Facility <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+                        Facility <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </th>
-                    <th className="px-4 py-3 text-right">
+                    <th scope="col" className="px-4 py-3.5 text-right">
                       <button type="button" onClick={() => toggleSort('quantity')} className="inline-flex items-center gap-1 hover:text-navy-900">
-                        Available <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+                        Available <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </th>
-                    <th className="px-4 py-3">
+                    <th scope="col" className="px-4 py-3.5">
                       <button type="button" onClick={() => toggleSort('expiryDate')} className="inline-flex items-center gap-1 hover:text-navy-900">
-                        Expiry <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+                        Expiry <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </th>
-                    <th className="px-4 py-3">Status</th>
-                    <th className="px-5 py-3 text-right">Actions</th>
+                    <th scope="col" className="px-4 py-3.5">Status</th>
+                    <th scope="col" className="px-6 py-3.5 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -393,8 +420,8 @@ export function InventoryPage() {
                             onClick={() => {
                               setAdjustTarget(b);
                               setAdjustMode('add');
-                              setAdjustDelta('10');
-                              setAdjustReason('Pharmacy stock update');
+                              setAdjustDelta('');
+                              setAdjustReason('');
                               setAdjustError('');
                             }}
                             title="Adjust stock"
@@ -629,6 +656,19 @@ export function InventoryPage() {
             </div>
           </div>
 
+          <div className="flex items-center gap-2.5 rounded-xl bg-[#F4F7FB] px-3.5 py-2.5">
+            <input
+              id="inv-coldchain"
+              type="checkbox"
+              checked={Boolean(form.coldChainRequired)}
+              onChange={(e) => setForm({ ...form, coldChainRequired: e.target.checked })}
+              className="h-4 w-4 rounded accent-teal-600"
+            />
+            <label htmlFor="inv-coldchain" className="text-xs font-medium text-slate-700">
+              Requires 2–8°C Cold-Chain Transport &amp; Storage
+            </label>
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -714,6 +754,7 @@ export function InventoryPage() {
                 type="text"
                 value={adjustReason}
                 onChange={(e) => setAdjustReason(e.target.value)}
+                placeholder="e.g. Ward dispensing or cycle count"
                 className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -751,6 +792,11 @@ export function InventoryPage() {
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (!file) return;
+              if (file.size > 1024 * 1024) {
+                addToast('CSV file is too large (max 1 MB).', 'error', 'Import Rejected');
+                e.target.value = '';
+                return;
+              }
               const reader = new FileReader();
               reader.onload = () => handleParseCSVText(String(reader.result || ''));
               reader.readAsText(file);

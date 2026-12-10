@@ -35,9 +35,9 @@ export function formatDate(isoStr) {
   const [y, m, d] = clean.split('-').map(Number);
   if (!y || !m || !d) return isoStr;
   const dt = new Date(y, m - 1, d);
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
+  return new Intl.DateTimeFormat('en-IN', {
     day: 'numeric',
+    month: 'short',
     year: 'numeric',
   }).format(dt);
 }
@@ -46,9 +46,9 @@ export function formatDateTime(isoStr) {
   if (!isoStr) return '—';
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return isoStr;
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
+  return new Intl.DateTimeFormat('en-IN', {
     day: 'numeric',
+    month: 'short',
     hour: 'numeric',
     minute: '2-digit',
   }).format(dt);
@@ -59,25 +59,25 @@ export function formatShortDate(isoStr) {
   const clean = isoStr.slice(0, 10);
   const [y, m, d] = clean.split('-').map(Number);
   const dt = new Date(y, m - 1, d);
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
+  return new Intl.DateTimeFormat('en-IN', {
     day: 'numeric',
+    month: 'short',
   }).format(dt);
 }
 
 export function formatNumber(val, decimals = 0) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return '0';
-  return new Intl.NumberFormat('en-US', {
+  return new Intl.NumberFormat('en-IN', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   }).format(Number(val));
 }
 
 export function formatCurrency(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return '$0';
-  return new Intl.NumberFormat('en-US', {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return '₹0';
+  return new Intl.NumberFormat('en-IN', {
     style: 'currency',
-    currency: 'USD',
+    currency: 'INR',
     maximumFractionDigits: 0,
   }).format(Number(val));
 }

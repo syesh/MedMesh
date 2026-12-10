@@ -1,12 +1,41 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createSeedData, DEMO_USERS } from '../data/seedData';
-import { computeIntelligence } from '../intelligence/engine';
-import { addDaysISO, generateId, getTodayISO } from '../utils/format';
+import { computeIntelligence, DEFAULT_SIMULATION } from '../intelligence/engine';
+import { isSupabaseConfigured, ROLE_PREVIEW_ENABLED, supabase } from '../lib/supabase';
+import { addDaysISO, daysBetween, generateId, getTodayISO } from '../utils/format';
 
-const STORAGE_KEY = 'medmesh_state_v1';
-const AUTH_STORAGE_KEY = 'medmesh_auth_v1';
+const STORAGE_KEY = 'medmesh_state_v2_in';
+const AUTH_STORAGE_KEY = 'medmesh_auth_v2_in';
 
 const AppContext = createContext(null);
+
+function makeInitials(name, email) {
+  const src = (name || email || 'MM').trim();
+  const parts = src.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return src.slice(0, 2).toUpperCase();
+}
+
+function mapSupabaseUser(authUser, profile = null) {
+  const name =
+    profile?.full_name ||
+    authUser.user_metadata?.full_name ||
+    authUser.email?.split('@')[0] ||
+    'Hospital Operator';
+  // Least privilege: role comes only from the server-managed profile row, never from editable metadata
+  const role = profile?.role || 'Inventory Manager';
+  const facilityId = profile?.facility_id ?? null;
+  return {
+    id: authUser.id,
+    email: authUser.email,
+    name,
+    role,
+    facilityId,
+    title: role,
+    avatarInitials: makeInitials(name, authUser.email),
+    authProvider: 'supabase',
+  };
+}
 
 function loadInitialState() {
   try {
@@ -24,11 +53,14 @@ function loadInitialState() {
 }
 
 function loadInitialUser() {
+  // With Supabase configured, identity comes exclusively from the verified Supabase session.
+  // Without it, a stored local session is only honoured in role-preview mode.
+  if (isSupabaseConfigured || !ROLE_PREVIEW_ENABLED) return null;
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.id && parsed.role) return parsed;
+      if (parsed && parsed.id && parsed.role && parsed.authProvider === 'local') return parsed;
     }
   } catch (err) {
     console.warn('MedMesh: failed to read stored session.', err);
@@ -39,29 +71,154 @@ function loadInitialUser() {
 export function AppProvider({ children }) {
   const [state, setState] = useState(loadInitialState);
   const [user, setUser] = useState(loadInitialUser);
+  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
+  const [simulation, setSimulationState] = useState(DEFAULT_SIMULATION);
+  const [resetCounter, setResetCounter] = useState(0);
   const [toasts, setToasts] = useState([]);
 
-  // Persist application state safely to localStorage
+  const hydratedRemoteRef = useRef(false);
+  const saveTimerRef = useRef(null);
+  const storageMode = isSupabaseConfigured && user?.authProvider === 'supabase' ? 'supabase' : 'local';
+
+  // Hydrate Supabase Auth session & workspace state when configured
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    const hydrateUserAndWorkspace = async (authUser) => {
+      if (!authUser) {
+        if (!cancelled) {
+          hydratedRemoteRef.current = false;
+          setUser((prev) => (prev?.authProvider === 'supabase' ? null : prev));
+          setAuthLoading(false);
+        }
+        return;
+      }
+
+      try {
+        const [{ data: profile }, { data: workspace }] = await Promise.all([
+          supabase.from('profiles').select('full_name, role, facility_id').eq('id', authUser.id).maybeSingle(),
+          supabase.from('medmesh_workspaces').select('state_json').eq('user_id', authUser.id).maybeSingle(),
+        ]);
+
+        if (cancelled) return;
+        setUser(mapSupabaseUser(authUser, profile));
+
+        if (
+          workspace?.state_json &&
+          Array.isArray(workspace.state_json.facilities) &&
+          Array.isArray(workspace.state_json.inventory)
+        ) {
+          setState(workspace.state_json);
+        } else {
+          const initialWorkspace = createSeedData();
+          setState(initialWorkspace);
+          await supabase.from('medmesh_workspaces').upsert(
+            {
+              user_id: authUser.id,
+              workspace_key: 'default',
+              state_json: initialWorkspace,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'user_id' }
+          );
+        }
+        hydratedRemoteRef.current = true;
+      } catch (err) {
+        console.warn('MedMesh: Supabase sync fallback to local cache.', err);
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    };
+
+    supabase.auth.getSession().then(({ data }) => {
+      hydrateUserAndWorkspace(data?.session?.user || null);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        hydrateUserAndWorkspace(session.user);
+      } else {
+        hydratedRemoteRef.current = false;
+        setUser((prev) => (prev?.authProvider === 'supabase' ? null : prev));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      listener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  // Persist application state locally AND sync debounced snapshots to Supabase when authenticated
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (err) {
       console.warn('MedMesh: unable to persist state to localStorage.', err);
     }
-  }, [state]);
 
-  // Persist demo auth session
+    if (isSupabaseConfigured && supabase && user?.authProvider === 'supabase' && hydratedRemoteRef.current) {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        supabase
+          .from('medmesh_workspaces')
+          .upsert(
+            {
+              user_id: user.id,
+              workspace_key: 'default',
+              state_json: state,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'user_id' }
+          )
+          .then(({ error }) => {
+            if (error) console.warn('MedMesh: Supabase workspace sync warning:', error.message);
+          });
+      }, 700);
+    }
+
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [state, user]);
+
+  // Persist local preview session only (Supabase sessions are managed by the Supabase client)
   useEffect(() => {
     try {
-      if (user) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
+      if (user && user.authProvider === 'local') localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
       else localStorage.removeItem(AUTH_STORAGE_KEY);
     } catch (err) {
-      console.warn('MedMesh: unable to persist auth session.', err);
+      console.warn('MedMesh: unable to persist session.', err);
     }
   }, [user]);
 
-  // Live intelligence calculations derived directly from state
-  const analytics = useMemo(() => computeIntelligence(state), [state]);
+  // Live intelligence calculations: baseline (1.0x) and active simulated state
+  const baselineAnalytics = useMemo(
+    () => computeIntelligence(state, DEFAULT_SIMULATION),
+    [state]
+  );
+  const analytics = useMemo(
+    () => computeIntelligence(state, simulation),
+    [state, simulation]
+  );
+  const isSimulationActive =
+    simulation.demandMultiplier !== 1.0 || simulation.supplierDelayDays !== 0;
+
+  const setSimulation = useCallback((nextSim) => {
+    setSimulationState((prev) => ({
+      ...DEFAULT_SIMULATION,
+      ...(typeof nextSim === 'function' ? nextSim(prev) : nextSim),
+    }));
+  }, []);
+
+  const resetSimulation = useCallback(() => {
+    setSimulationState(DEFAULT_SIMULATION);
+  }, []);
 
   // Toast notifications helper
   const addToast = useCallback((message, type = 'info', title = '') => {
@@ -78,51 +235,112 @@ export function AppProvider({ children }) {
 
   const actorInfo = useCallback(
     () => ({
-      actor: user ? user.name : 'Demo Operator',
+      actor: user ? user.name : 'Operations Lead',
       role: user ? user.role : 'System Administrator',
     }),
     [user]
   );
 
   // =========================================================================
-  // AUTHENTICATION (Local Demonstration Only)
+  // AUTHENTICATION (Supabase Auth with Seamless Local Fallback)
   // =========================================================================
   const loginWithCredentials = useCallback(
-    (email, password) => {
-      const match = DEMO_USERS.find(
-        (u) => u.email.toLowerCase() === (email || '').trim().toLowerCase() && u.password === password
-      );
-      if (!match) {
-        return { ok: false, error: 'Invalid demo credentials. Use one of the listed demo accounts below.' };
+    async (email, password) => {
+      const cleanEmail = (email || '').trim().toLowerCase();
+
+      if (isSupabaseConfigured && supabase) {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+        if (error || !data?.user) {
+          return { ok: false, error: error?.message || 'Invalid email or password.' };
+        }
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('full_name, role, facility_id')
+          .eq('id', data.user.id)
+          .maybeSingle();
+        const mapped = mapSupabaseUser(data.user, profile);
+        setUser(mapped);
+        addToast(`Welcome back, ${mapped.name}`, 'success', 'Signed In');
+        return { ok: true, user: mapped };
       }
-      const { password: _pw, ...safeUser } = match;
-      setUser(safeUser);
-      addToast(`Signed in as ${safeUser.name} (${safeUser.role})`, 'success', 'Session Active');
-      return { ok: true, user: safeUser };
+
+      return { ok: false, error: 'Authentication service is not configured. Please contact your administrator.' };
     },
     [addToast]
   );
 
-  const loginAsDemoRole = useCallback(
+  const signUpWithEmail = useCallback(
+    async ({ email, password, fullName, role = 'System Administrator', facilityId = null }) => {
+      if (!isSupabaseConfigured || !supabase) {
+        return {
+          ok: false,
+          error: 'Account registration is currently unavailable. Please contact your administrator.',
+        };
+      }
+      const { data, error } = await supabase.auth.signUp({
+        email: (email || '').trim().toLowerCase(),
+        password,
+        options: {
+          data: { full_name: fullName?.trim() || 'Hospital Operator', role, facility_id: facilityId },
+        },
+      });
+      if (error) return { ok: false, error: error.message };
+      if (data?.user && data?.session) {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('full_name, role, facility_id')
+          .eq('id', data.user.id)
+          .maybeSingle();
+        const mapped = mapSupabaseUser(data.user, profile);
+        setUser(mapped);
+        addToast(`Account created for ${mapped.name}.`, 'success', 'Workspace Ready');
+        return { ok: true, user: mapped, needsConfirmation: false };
+      }
+      addToast('Verification email sent. Please confirm your inbox to sign in.', 'info', 'Check Your Email');
+      return { ok: true, needsConfirmation: true };
+    },
+    [addToast]
+  );
+
+  const loginAsRole = useCallback(
     (userId) => {
+      if (!ROLE_PREVIEW_ENABLED) return null;
       const match = DEMO_USERS.find((u) => u.id === userId) || DEMO_USERS[0];
       const { password: _pw, ...safeUser } = match;
-      setUser(safeUser);
-      addToast(`Instant demo access: ${safeUser.name} (${safeUser.role})`, 'success', 'Welcome to MedMesh');
+      // Never mutate the role of a verified Supabase session
+      setUser((prev) => (prev?.authProvider === 'supabase' ? prev : { ...safeUser, authProvider: 'local' }));
+      addToast(`Role preview: ${safeUser.role}`, 'info', 'Preview Session');
       return safeUser;
     },
     [addToast]
   );
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
+    if (isSupabaseConfigured && supabase && user?.authProvider === 'supabase') {
+      await supabase.auth.signOut();
+    }
+    hydratedRemoteRef.current = false;
     setUser(null);
-    addToast('You have been signed out of the demonstration session.', 'info', 'Signed Out');
-  }, [addToast]);
+    // Clear cached workspace so the next operator on a shared device never sees this data
+    const fresh = createSeedData();
+    setState(fresh);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    addToast('You have been signed out.', 'info', 'Signed Out');
+  }, [addToast, user]);
 
   const updateProfile = useCallback(
     (updates) => {
-      setUser((prev) => (prev ? { ...prev, ...updates } : prev));
-      addToast('Profile details updated locally.', 'success', 'Profile Saved');
+      // Role and facility are server-managed and can never be edited client-side
+      const { role: _r, facilityId: _f, ...safeUpdates } = updates || {};
+      setUser((prev) => (prev ? { ...prev, ...safeUpdates } : prev));
+      addToast('Profile details updated.', 'success', 'Profile Saved');
     },
     [addToast]
   );
@@ -142,15 +360,15 @@ export function AppProvider({ children }) {
         name: facilityInput.name.trim(),
         shortName: facilityInput.shortName?.trim() || `${code} (${facilityInput.name.trim().slice(0, 20)})`,
         type: facilityInput.type || 'Community Acute Clinic',
-        region: facilityInput.region?.trim() || 'Metro Region',
-        city: facilityInput.city?.trim() || 'Central City',
+        region: facilityInput.region?.trim() || 'Bengaluru Region',
+        city: facilityInput.city?.trim() || 'Bengaluru',
         address: facilityInput.address?.trim() || '',
         beds: Number(facilityInput.beds) || 100,
         coldChainCapable: Boolean(facilityInput.coldChainCapable),
         manager: facilityInput.manager?.trim() || actor,
-        contactPhone: facilityInput.contactPhone?.trim() || '(555) 210-0000',
+        contactPhone: facilityInput.contactPhone?.trim() || '+91 80 2670 0000',
         status: 'Active',
-        coordinates: { lat: 37.76, lng: -122.42 },
+        coordinates: { lat: 12.97, lng: 77.59 },
       };
 
       setState((prev) => ({
@@ -608,6 +826,165 @@ export function AppProvider({ children }) {
     [actorInfo, addToast, state.inventory, state.transfers]
   );
 
+  // One-click atomic Approve & Complete Delivery (rebalances both facilities immediately)
+  const executeRedistributionImmediately = useCallback(
+    (proposal, customQuantity = null) => {
+      const { actor, role } = actorInfo();
+      const qty = Math.round(Number(customQuantity ?? proposal.recommendedQty));
+      const sourceBatch = state.inventory.find((b) => b.id === proposal.batchId);
+      if (!sourceBatch) {
+        addToast('Source batch is no longer available.', 'error', 'Validation Failed');
+        return { ok: false, error: 'Source batch no longer exists.' };
+      }
+
+      const today = getTodayISO();
+      if (sourceBatch.expiryDate < today) {
+        addToast('Cannot execute transfer: batch has expired.', 'error', 'Expired Stock Blocked');
+        return { ok: false, error: 'Expired medicines can never be redistributed.' };
+      }
+
+      const reservedQty = state.transfers
+        .filter((t) => (t.status === 'Pending Dispatch' || t.status === 'In Transit') && t.batchId === sourceBatch.id)
+        .reduce((s, t) => s + t.quantity, 0);
+      const freeQty = sourceBatch.quantity - reservedQty;
+
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return { ok: false, error: 'Transfer quantity must be greater than zero.' };
+      }
+      if (qty > freeQty) {
+        return {
+          ok: false,
+          error: `Requested ${qty} ${sourceBatch.unit} exceeds available unreserved batch quantity (${freeQty}).`,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const transferId = generateId('TRF');
+      const newSourceQty = sourceBatch.quantity - qty;
+      const destRef = state.inventory.find(
+        (b) => b.facilityId === proposal.destinationFacilityId && b.medicineId === proposal.medicineId
+      );
+      const existingDestSameBatch = state.inventory.find(
+        (b) =>
+          b.facilityId === proposal.destinationFacilityId &&
+          b.medicineId === proposal.medicineId &&
+          b.batchNumber === sourceBatch.batchNumber
+      );
+
+      let updatedInventory;
+      let resultingDestBatchQty;
+      if (existingDestSameBatch) {
+        resultingDestBatchQty = existingDestSameBatch.quantity + qty;
+        updatedInventory = state.inventory.map((b) => {
+          if (b.id === sourceBatch.id) return { ...b, quantity: newSourceQty };
+          if (b.id === existingDestSameBatch.id) return { ...b, quantity: resultingDestBatchQty };
+          return b;
+        });
+      } else {
+        resultingDestBatchQty = qty;
+        const transferredBatch = {
+          ...sourceBatch,
+          id: generateId('INV'),
+          facilityId: proposal.destinationFacilityId,
+          quantity: qty,
+          minThreshold: destRef ? destRef.minThreshold : sourceBatch.minThreshold,
+          avgDailyConsumption: destRef ? destRef.avgDailyConsumption : sourceBatch.avgDailyConsumption,
+          trendFactor: destRef ? destRef.trendFactor : 1.0,
+        };
+        updatedInventory = [
+          transferredBatch,
+          ...state.inventory.map((b) => (b.id === sourceBatch.id ? { ...b, quantity: newSourceQty } : b)),
+        ];
+      }
+
+      const daysToExp = daysBetween(today, sourceBatch.expiryDate);
+      const rescuedExpiryUnits = daysToExp <= 45 ? qty : 0;
+      const rescuedExpiryValue = Number((rescuedExpiryUnits * (sourceBatch.unitCost || 10)).toFixed(0));
+
+      const completedTransfer = {
+        id: transferId,
+        proposalKey: proposal.proposalKey,
+        medicineId: proposal.medicineId,
+        medicineName: proposal.medicineName,
+        batchId: proposal.batchId,
+        batchNumber: proposal.batchNumber,
+        batchExpiryDate: proposal.batchExpiryDate,
+        sourceFacilityId: proposal.sourceFacilityId,
+        destinationFacilityId: proposal.destinationFacilityId,
+        quantity: qty,
+        unit: proposal.unit,
+        estimatedDeliveryHours: proposal.estimatedDeliveryHours,
+        status: 'Completed',
+        priority: proposal.priority,
+        rationale: proposal.rationale,
+        expectedImpact: proposal.expectedImpact,
+        approvedBy: actor,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+        rescuedExpiryUnits,
+        rescuedExpiryValue,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        inventory: updatedInventory,
+        transfers: [completedTransfer, ...prev.transfers],
+        transactions: [
+          {
+            id: generateId('TXN'),
+            timestamp: now,
+            type: 'Transfer In',
+            facilityId: proposal.destinationFacilityId,
+            medicineId: proposal.medicineId,
+            medicineName: proposal.medicineName,
+            batchNumber: proposal.batchNumber,
+            delta: qty,
+            resultingQty: resultingDestBatchQty,
+            unit: proposal.unit,
+            actor,
+            note: `Completed redistribution ${transferId} received from ${proposal.sourceFacilityCode}`,
+          },
+          {
+            id: generateId('TXN'),
+            timestamp: now,
+            type: 'Transfer Out',
+            facilityId: proposal.sourceFacilityId,
+            medicineId: proposal.medicineId,
+            medicineName: proposal.medicineName,
+            batchNumber: proposal.batchNumber,
+            delta: -qty,
+            resultingQty: newSourceQty,
+            unit: proposal.unit,
+            actor,
+            note: `Completed redistribution ${transferId} dispatched to ${proposal.destinationFacilityCode}`,
+          },
+          ...prev.transactions,
+        ],
+        auditLogs: [
+          {
+            id: generateId('AUD'),
+            timestamp: now,
+            actor,
+            role,
+            category: 'Redistribution',
+            action: 'Transfer Executed',
+            details: `Executed ${transferId}: transferred ${qty} ${proposal.unit} of ${proposal.medicineName} (${proposal.batchNumber}) from ${proposal.sourceFacilityCode} to ${proposal.destinationFacilityCode}. Inventories rebalanced immediately.`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+
+      addToast(
+        `Transferred ${qty} ${proposal.unit} (${proposal.sourceFacilityCode} → ${proposal.destinationFacilityCode}). Inventories updated!`,
+        'success',
+        'Transfer Completed'
+      );
+      return { ok: true, transfer: completedTransfer };
+    },
+    [actorInfo, addToast, state.inventory, state.transfers]
+  );
+
   const rejectRedistributionProposal = useCallback(
     (proposal, reason = 'Deferred by operations reviewer') => {
       const { actor, role } = actorInfo();
@@ -732,12 +1109,24 @@ export function AppProvider({ children }) {
         const facMap = new Map(state.facilities.map((f) => [f.id, f.code]));
         const srcCode = facMap.get(transfer.sourceFacilityId) || transfer.sourceFacilityId;
         const dstCode = facMap.get(transfer.destinationFacilityId) || transfer.destinationFacilityId;
+        const daysToExp = daysBetween(getTodayISO(), sourceBatch.expiryDate);
+        const rescuedExpiryUnits = daysToExp <= 45 ? transfer.quantity : 0;
+        const rescuedExpiryValue = Number((rescuedExpiryUnits * (sourceBatch.unitCost || 10)).toFixed(0));
 
         setState((prev) => ({
           ...prev,
           inventory: updatedInventory,
           transfers: prev.transfers.map((t) =>
-            t.id === transferId ? { ...t, status: 'Completed', updatedAt: now, completedAt: now } : t
+            t.id === transferId
+              ? {
+                  ...t,
+                  status: 'Completed',
+                  updatedAt: now,
+                  completedAt: now,
+                  rescuedExpiryUnits,
+                  rescuedExpiryValue,
+                }
+              : t
           ),
           transactions: [
             {
@@ -868,7 +1257,7 @@ export function AppProvider({ children }) {
             role,
             category: 'Procurement',
             action: 'PO Created',
-            details: `Created ${newOrder.id} for ${qty} ${newOrder.unit} of ${newOrder.medicineName} (Est. $${newOrder.estimatedCost}).`,
+            details: `Created ${newOrder.id} for ${qty} ${newOrder.unit} of ${newOrder.medicineName} (Est. ₹${newOrder.estimatedCost.toLocaleString('en-IN')}).`,
           },
           ...prev.auditLogs,
         ],
@@ -1032,18 +1421,20 @@ export function AppProvider({ children }) {
     [actorInfo, addToast]
   );
 
-  const resetDemoData = useCallback(() => {
+  const resetNetworkData = useCallback(() => {
     const fresh = createSeedData();
     setState(fresh);
+    setSimulationState(DEFAULT_SIMULATION);
+    setResetCounter((c) => c + 1);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
     } catch {
       // ignore storage quota issues
     }
     addToast(
-      'Demonstration scenario restored (Medicine X/Y/Z, facilities, expiry & procurement data reset).',
+      'Regional supply network dataset restored to baseline state.',
       'success',
-      'Demo Data Reset'
+      'Dataset Restored'
     );
   }, [addToast]);
 
@@ -1051,12 +1442,23 @@ export function AppProvider({ children }) {
     () => ({
       state,
       analytics,
+      baselineAnalytics,
+      simulation,
+      isSimulationActive,
+      setSimulation,
+      resetSimulation,
+      resetCounter,
       user,
+      authLoading,
+      storageMode,
+      isSupabaseConfigured,
       toasts,
       addToast,
       dismissToast,
       loginWithCredentials,
-      loginAsDemoRole,
+      signUpWithEmail,
+      loginAsRole,
+      loginAsDemoRole: loginAsRole,
       logout,
       updateProfile,
       addFacility,
@@ -1068,6 +1470,7 @@ export function AppProvider({ children }) {
       deleteInventoryBatch,
       importInventoryBatches,
       approveRedistributionProposal,
+      executeRedistributionImmediately,
       rejectRedistributionProposal,
       restoreRejectedProposal,
       updateTransferStatus,
@@ -1076,17 +1479,27 @@ export function AppProvider({ children }) {
       toggleNotificationRead,
       markAllNotificationsRead,
       updateSettings,
-      resetDemoData,
+      resetNetworkData,
+      resetDemoData: resetNetworkData,
     }),
     [
       state,
       analytics,
+      baselineAnalytics,
+      simulation,
+      isSimulationActive,
+      setSimulation,
+      resetSimulation,
+      resetCounter,
       user,
+      authLoading,
+      storageMode,
       toasts,
       addToast,
       dismissToast,
       loginWithCredentials,
-      loginAsDemoRole,
+      signUpWithEmail,
+      loginAsRole,
       logout,
       updateProfile,
       addFacility,
@@ -1098,6 +1511,7 @@ export function AppProvider({ children }) {
       deleteInventoryBatch,
       importInventoryBatches,
       approveRedistributionProposal,
+      executeRedistributionImmediately,
       rejectRedistributionProposal,
       restoreRejectedProposal,
       updateTransferStatus,
@@ -1106,7 +1520,7 @@ export function AppProvider({ children }) {
       toggleNotificationRead,
       markAllNotificationsRead,
       updateSettings,
-      resetDemoData,
+      resetNetworkData,
     ]
   );
 

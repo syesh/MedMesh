@@ -78,8 +78,8 @@ export function FacilitiesPage() {
     });
     const chartData = rows.slice(0, 7).map((r) => ({
       name: r.medicineName.split('—')[0].trim().slice(0, 14),
-      [fA?.code || 'Facility A']: r.qtyA,
-      [fB?.code || 'Facility B']: r.qtyB,
+      qtyA: r.qtyA,
+      qtyB: r.qtyB,
     }));
     return { fA, fB, rows, chartData };
   }, [analytics.facilitySummaries, analytics.stockoutPositions, compareA, compareB]);
@@ -264,24 +264,35 @@ export function FacilitiesPage() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between border-b border-slate-100 bg-[#F7F9FB] px-5 py-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-[#F7F9FB] px-6 py-3.5 text-sm">
                 <span className="font-semibold text-navy-900">
                   Medicine Inventory ({selectedPositions.length})
                 </span>
-                <Link to="/app/inventory" className="font-medium text-teal-700 hover:underline">
-                  Manage batches →
-                </Link>
+                <div className="flex items-center gap-4 text-xs">
+                  <Link
+                    to={`/app/stockouts?facility=${encodeURIComponent(selectedSummary.id)}`}
+                    className="font-semibold text-navy-700 hover:text-navy-900 hover:underline"
+                  >
+                    Forecasts →
+                  </Link>
+                  <Link
+                    to={`/app/inventory?facility=${encodeURIComponent(selectedSummary.id)}`}
+                    className="font-semibold text-teal-700 hover:text-teal-800 hover:underline"
+                  >
+                    Manage batches →
+                  </Link>
+                </div>
               </div>
 
               <div tabIndex={0} role="region" aria-label="Selected facility medicine table" className="mm-table-region">
-                <table className="text-left text-xs">
+                <table className="text-left text-sm">
                   <thead>
-                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      <th className="px-5 py-3">Medicine</th>
-                      <th className="px-4 py-3 text-right">Stock</th>
-                      <th className="px-4 py-3 text-right">Daily Use</th>
-                      <th className="px-4 py-3 text-right">Runway</th>
-                      <th className="px-5 py-3">Position</th>
+                    <tr className="border-b border-slate-100 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      <th scope="col" className="px-6 py-3.5">Medicine</th>
+                      <th scope="col" className="px-4 py-3.5 text-right">Stock</th>
+                      <th scope="col" className="px-4 py-3.5 text-right">Daily Use</th>
+                      <th scope="col" className="px-4 py-3.5 text-right">Runway</th>
+                      <th scope="col" className="px-6 py-3.5">Position</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -372,8 +383,8 @@ export function FacilitiesPage() {
                   <YAxis tick={{ fontSize: 11, fill: '#94A3B8' }} axisLine={false} tickLine={false} />
                   <Tooltip contentStyle={{ borderRadius: 8, fontSize: 12 }} />
                   <Legend wrapperStyle={{ fontSize: 12 }} />
-                  <Bar dataKey={comparison.fA?.code || 'Facility A'} fill="#0B192C" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey={comparison.fB?.code || 'Facility B'} fill="#0D9488" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="qtyA" name={comparison.fA?.code || 'Facility A'} fill="#0B192C" radius={[5, 5, 0, 0]} maxBarSize={32} />
+                  <Bar dataKey="qtyB" name={comparison.fB?.code || 'Facility B'} fill="#0D9488" radius={[5, 5, 0, 0]} maxBarSize={32} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -389,14 +400,14 @@ export function FacilitiesPage() {
               </Link>
             </div>
             <div tabIndex={0} role="region" aria-label="Facility comparison table" className="mm-table-region">
-              <table className="text-left text-xs">
+              <table className="text-left text-sm">
                 <thead>
-                  <tr className="border-b border-slate-100 bg-[#F7F9FB] text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    <th className="px-5 py-3">Medicine</th>
-                    <th className="px-4 py-3 text-right">{comparison.fA?.code}</th>
-                    <th className="px-4 py-3">{comparison.fA?.code} Status</th>
-                    <th className="px-4 py-3 text-right">{comparison.fB?.code}</th>
-                    <th className="px-5 py-3">{comparison.fB?.code} Status</th>
+                  <tr className="border-b border-slate-100 bg-[#F7F9FB] text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <th scope="col" className="px-6 py-3.5">Medicine</th>
+                    <th scope="col" className="px-4 py-3.5 text-right">{comparison.fA?.code}</th>
+                    <th scope="col" className="px-4 py-3.5">{comparison.fA?.code} Status</th>
+                    <th scope="col" className="px-4 py-3.5 text-right">{comparison.fB?.code}</th>
+                    <th scope="col" className="px-6 py-3.5">{comparison.fB?.code} Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
